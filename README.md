@@ -95,6 +95,25 @@ npm run build:4k     # 渲染 4K 成品（输出至 promo-video/out/，已忽略
 | `core/Vendor/`、`core/.dev/` | `llama.cpp` 源码编译产物与 EmbeddingGemma 2 本地模型（首次构建或运行时自动准备）。 |
 | `core/build.noindex/`、`indexer/target/`、`promo-video/out/` | 本地构建、打包与视频渲染产物，均已加入 `.gitignore`。 |
 
+## 请我喝杯咖啡 ☕
+
+Findex 坚持以 MIT 协议完全免费开源，所有功能永久免费、无试用期、无付费墙。如果它帮你找回过重要文件、省下了不少时间，欢迎点个 **Star ⭐**，或者自愿请作者喝杯咖啡，支持 macOS 与 Windows 双端持续维护与迭代：
+
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/donate-wechat.jpg" width="220" alt="微信赞赏码（zseawin）" /><br />
+      <strong>微信赞赏（WeChat Pay）</strong>
+    </td>
+    <td align="center">
+      <img src="docs/donate-alipay.jpg" width="220" alt="支付宝赞赏码（ocean）" /><br />
+      <strong>支付宝（Alipay）</strong>
+    </td>
+  </tr>
+</table>
+
+> 完全自愿 · 无论是否赞赏，都享有完全一致的全部功能。
+
 ## 许可证与致谢
 
 本项目以 [MIT License](LICENSE) 开源，永久免费使用。
