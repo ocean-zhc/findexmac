@@ -1,0 +1,109 @@
+{
+  "pageW": 1920,
+  "pageH": 1080,
+  "hasDirty07": false,
+  "hasDirtyDocker": false,
+  "hasDirtyNobgm": false,
+  "searchInput": {
+    "x": 127,
+    "y": 12,
+    "w": 1603,
+    "h": 38
+  },
+  "searchBox": {
+    "x": 86,
+    "y": 11,
+    "w": 1703,
+    "h": 40
+  },
+  "statusBtn": {
+    "x": 1816,
+    "y": 1040,
+    "w": 88,
+    "h": 32
+  },
+  "filterBtn": {
+    "x": 1830,
+    "y": 65,
+    "w": 74,
+    "h": 36
+  },
+  "rows": [
+    {
+      "idx": 0,
+      "title": "Q4-Architecture-Review.pdf",
+      "x": 16,
+      "y": 121,
+      "w": 1482,
+      "h": 77,
+      "file": "row-0.png"
+    },
+    {
+      "idx": 1,
+      "title": "session.rs",
+      "x": 16,
+      "y": 202,
+      "w": 1482,
+      "h": 103,
+      "file": "row-1.png"
+    },
+    {
+      "idx": 2,
+      "title": "Screen Shot Liquid Glass UI.png",
+      "x": 16,
+      "y": 309,
+      "w": 1482,
+      "h": 77,
+      "file": "row-2.png"
+    },
+    {
+      "idx": 3,
+      "title": "demo-keynote-clip.mp4",
+      "x": 16,
+      "y": 389,
+      "w": 1482,
+      "h": 77,
+      "file": "row-3.png"
+    },
+    {
+      "idx": 4,
+      "title": "Liquid-Glass-Tokens.fig",
+      "x": 16,
+      "y": 470,
+      "w": 1482,
+      "h": 58,
+      "file": "row-4.png"
+    }
+  ],
+  "sessionIdx": 1,
+  "previewPane": {
+    "x": 1514,
+    "y": 121,
+    "w": 390,
+    "h": 902
+  },
+  "filtersPopover": {
+    "x": 1461,
+    "y": 106,
+    "w": 446,
+    "h": 722
+  },
+  "indexStatusPopover": {
+    "x": 1533,
+    "y": 750,
+    "w": 374,
+    "h": 285
+  },
+  "panelRect": {
+    "x": 120,
+    "y": 8,
+    "w": 680,
+    "h": 462
+  },
+  "trayRect": {
+    "x": 0,
+    "y": 0,
+    "w": 420,
+    "h": 374
+  }
+}
