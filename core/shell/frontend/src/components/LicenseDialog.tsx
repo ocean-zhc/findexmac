@@ -66,14 +66,14 @@ export function LicenseDialog({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={t('Free & Open Source')}
+        aria-label={t('Free & Source Available')}
         className={`w-full max-w-[448px] rounded-[28px] border border-black/[0.08] p-6 shadow-[0_24px_64px_rgba(15,23,42,0.28)] backdrop-blur-2xl dark:border-white/[0.12] dark:shadow-[0_32px_72px_rgba(0,0,0,0.62)] ${glassPopoverSurfaceClassFor(appearance)}`}
       >
         <div className="mb-5 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <h2 className="text-[20px] font-semibold tracking-tight">{t('Free & Open Source')}</h2>
+            <h2 className="text-[20px] font-semibold tracking-tight">{t('Free & Source Available')}</h2>
             <span className="rounded-full border border-emerald-500/30 bg-emerald-500/14 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:border-emerald-400/30 dark:bg-emerald-400/16 dark:text-emerald-200">
-              MIT
+              MITNC-1.0
             </span>
           </div>
           {dismissible && (
@@ -97,7 +97,7 @@ export function LicenseDialog({
               </span>
               <div className="min-w-0 flex-1">
                 <div className="text-[16px] font-semibold leading-tight">
-                  {status?.productName || t('Findex Open Source (MIT)')}
+                  {status?.productName || t('Findex Source-Available (MITNC-1.0)')}
                 </div>
                 <div className="mt-1 text-xs opacity-70">
                   {t('Permanently unlocked · No trial, no paywall, no license key')}
@@ -107,7 +107,7 @@ export function LicenseDialog({
           </div>
 
           <p className="px-1 text-[12.5px] leading-relaxed opacity-80">
-            {t('Paid licensing and checkout are permanently closed. All search, OCR, semantic indexing, and preview features run free and locally under the MIT License.')}
+            {t('Paid licensing and checkout are permanently closed. All search, OCR, semantic indexing, and preview features run free and locally under MITNC-1.0 (MIT + No Claude).')}
           </p>
 
           <div className="space-y-2 rounded-[20px] border border-black/[0.07] bg-white/45 px-4 py-3 text-xs dark:border-white/[0.10] dark:bg-white/[0.05]">

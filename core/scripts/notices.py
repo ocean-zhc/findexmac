@@ -139,7 +139,7 @@ def main():
     parts = [
         "Findex for Windows and Linux includes code from these projects, under their own licenses. Thank you.",
         "",
-        "Findex (https://github.com/ocean-zhc/findexmac) is MIT licensed; its license is the first one below. The model it uses, "
+        "Findex (https://github.com/ocean-zhc/findexmac) is licensed under the MIT + No Claude License (MITNC-1.0); its license is the first one below. The model it uses, "
         "Google DeepMind's EmbeddingGemma 2 (Apache 2.0), isn't part of this download: Findex downloads it from Hugging "
         "Face on first launch.",
         "",

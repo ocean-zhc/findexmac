@@ -541,14 +541,14 @@ export const zhHans: Record<string, string> = {
     '检查更新失败，请稍后重试或前往 findexmac.com 下载最新版。',
   'Findex %@ is available on findexmac.com. Download and drag to Applications to upgrade — your model and index are kept automatically.':
     '官网已发布 Findex %@，下载后拖入「应用程序」覆盖安装即可，已有模型与索引会自动保留。',
-  'Free & Open Source': '免费开源',
-  'Findex Open Source (MIT)': 'Findex 开源版（MIT）',
+  'Free & Source Available': '免费 · 源码可用',
+  'Findex Source-Available (MITNC-1.0)': 'Findex 源码可用版（MITNC-1.0）',
   'Permanently unlocked · No trial, no paywall, no license key':
     '永久免费解锁 · 无试用期、无付费墙、无激活码',
-  'Paid licensing and checkout are permanently closed. All search, OCR, semantic indexing, and preview features run free and locally under the MIT License.':
-    '原付费授权与结账通道已永久锁定关闭。所有搜索、OCR、多模态语义索引与预览功能均在本地免费运行，基于 MIT 协议开源。',
-  'Open Source Details': '查看详情',
+  'Paid licensing and checkout are permanently closed. All search, OCR, semantic indexing, and preview features run free and locally under MITNC-1.0 (MIT + No Claude).':
+    '原付费授权与结账通道已永久锁定关闭。所有搜索、OCR、多模态语义索引与预览功能均在本地免费运行，源码采用 MITNC-1.0（MIT + No Claude）许可。',
+  'License Details': '查看许可详情',
   'Official Website': '官方网站',
-  'Source Code': '开源仓库',
+  'Source Code': '源码仓库',
   'GitHub': 'GitHub',
 }

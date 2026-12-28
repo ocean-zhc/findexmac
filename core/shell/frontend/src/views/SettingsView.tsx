@@ -634,9 +634,9 @@ export function SettingsView({
                   </span>
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
-                      <span>{t('Free & Open Source')}</span>
+                      <span>{t('Free & Source Available')}</span>
                       <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-400/20 dark:text-emerald-200">
-                        MIT
+                        MITNC-1.0
                       </span>
                     </div>
                     <div className="truncate text-xs opacity-70">
@@ -656,7 +656,7 @@ export function SettingsView({
                     else setLicenseDialogOpen(true)
                   }}
                 >
-                  {t('Open Source Details')}
+                  {t('License Details')}
                 </GlassButton>
               </GlassCard>
 

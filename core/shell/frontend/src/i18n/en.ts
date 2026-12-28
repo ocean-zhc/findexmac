@@ -561,13 +561,13 @@ export const en: Record<string, string> = {
     'Failed to check updates. Visit findexmac.com to download the latest version.',
   'Findex %@ is available on findexmac.com. Download and drag to Applications to upgrade — your model and index are kept automatically.':
     'Findex %@ is available on findexmac.com. Download and drag to Applications to upgrade — your model and index are kept automatically.',
-  'Free & Open Source': 'Free & Open Source',
-  'Findex Open Source (MIT)': 'Findex Open Source (MIT)',
+  'Free & Source Available': 'Free & Source Available',
+  'Findex Source-Available (MITNC-1.0)': 'Findex Source-Available (MITNC-1.0)',
   'Permanently unlocked · No trial, no paywall, no license key':
     'Permanently unlocked · No trial, no paywall, no license key',
-  'Paid licensing and checkout are permanently closed. All search, OCR, semantic indexing, and preview features run free and locally under the MIT License.':
-    'Paid licensing and checkout are permanently closed. All search, OCR, semantic indexing, and preview features run free and locally under the MIT License.',
-  'Open Source Details': 'Details',
+  'Paid licensing and checkout are permanently closed. All search, OCR, semantic indexing, and preview features run free and locally under MITNC-1.0 (MIT + No Claude).':
+    'Paid licensing and checkout are permanently closed. All search, OCR, semantic indexing, and preview features run free and locally under MITNC-1.0 (MIT + No Claude).',
+  'License Details': 'License Details',
   'Official Website': 'Official Website',
   'Source Code': 'Source Code',
   'GitHub': 'GitHub',

@@ -1,4 +1,4 @@
-//! Findex is 100% free and open source (MIT License).
+//! Findex is free, with source available under MITNC-1.0 (MIT + No Claude).
 //! Paid licensing, trials, and remote activation endpoints are permanently locked closed.
 
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ pub const PAID_LICENSING_ENABLED: bool = false;
 pub const TRIAL_DAYS: u64 = 0;
 pub const OFFLINE_GRACE_DAYS: u64 = 0;
 pub const DEFAULT_SEAT_LIMIT: u32 = 0;
-pub const OPEN_SOURCE_URL: &str = if cfg!(target_os = "windows") {
+pub const SOURCE_AVAILABLE_URL: &str = if cfg!(target_os = "windows") {
     "https://github.com/ocean-zhc/findexwin"
 } else {
     "https://github.com/ocean-zhc/findexmac"
@@ -20,9 +20,9 @@ pub const WEBSITE_URL: &str = if cfg!(target_os = "windows") {
 } else {
     "https://findexmac.com/"
 };
-pub const PURCHASE_URL: &str = OPEN_SOURCE_URL;
-pub const OPEN_SOURCE_CLOSED_ERROR: &str =
-    "OPEN_SOURCE_FREE: Paid licensing is closed; Findex is free and open source under the MIT License.";
+pub const PURCHASE_URL: &str = SOURCE_AVAILABLE_URL;
+pub const SOURCE_AVAILABLE_CLOSED_ERROR: &str =
+    "SOURCE_AVAILABLE_FREE: Paid licensing is closed; Findex is free, with source available under MITNC-1.0 (MIT + No Claude).";
 
 pub fn is_allowed_merchant_with(
     _env_name: &str,
@@ -68,7 +68,7 @@ pub struct ActivatedDeviceDto {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LicenseStatusDto {
-    /// Always `"active"` in free open-source builds.
+    /// Always `"active"` in free source-available builds.
     pub state: String,
     pub unlocked: bool,
     pub environment: String,
@@ -125,10 +125,10 @@ impl LicenseManager {
         LicenseStatusDto {
             state: "active".to_string(),
             unlocked: true,
-            environment: "open_source".to_string(),
+            environment: "source_available".to_string(),
             key: None,
             key_masked: None,
-            product_name: Some("Findex Open Source (MIT)".to_string()),
+            product_name: Some("Findex Source-Available (MITNC-1.0)".to_string()),
             customer_email: None,
             trial_days_total: 0,
             trial_ends_at: 0,
@@ -147,7 +147,7 @@ impl LicenseManager {
     }
 
     pub async fn activate(&self, _raw_key: String) -> Result<LicenseStatusDto, String> {
-        Err(OPEN_SOURCE_CLOSED_ERROR.to_string())
+        Err(SOURCE_AVAILABLE_CLOSED_ERROR.to_string())
     }
 
     pub async fn validate(&self) -> LicenseStatusDto {
@@ -155,11 +155,11 @@ impl LicenseManager {
     }
 
     pub async fn deactivate(&self, _instance_id: Option<String>) -> Result<LicenseStatusDto, String> {
-        Err(OPEN_SOURCE_CLOSED_ERROR.to_string())
+        Err(SOURCE_AVAILABLE_CLOSED_ERROR.to_string())
     }
 
     pub async fn deactivate_all(&self) -> Result<LicenseStatusDto, String> {
-        Err(OPEN_SOURCE_CLOSED_ERROR.to_string())
+        Err(SOURCE_AVAILABLE_CLOSED_ERROR.to_string())
     }
 }
 
@@ -187,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn open_source_mode_is_permanently_unlocked() {
+    fn source_available_mode_is_permanently_unlocked() {
         assert!(!PAID_LICENSING_ENABLED);
         let bogus_path = std::env::temp_dir().join("findex-open-source-must-not-exist.json");
         let _ = std::fs::remove_file(&bogus_path);
@@ -198,15 +198,15 @@ mod tests {
         let status = mgr.status();
         assert_eq!(status.state, "active");
         assert!(status.unlocked);
-        assert_eq!(status.environment, "open_source");
-        assert_eq!(status.product_name.as_deref(), Some("Findex Open Source (MIT)"));
+        assert_eq!(status.environment, "source_available");
+        assert_eq!(status.product_name.as_deref(), Some("Findex Source-Available (MITNC-1.0)"));
         assert_eq!(status.trial_days_total, 0);
         assert_eq!(status.trial_remaining_secs, 0);
         assert_eq!(status.activations_used, 0);
         assert_eq!(status.activations_limit, 0);
         assert!(status.devices.is_empty());
         assert_eq!(status.last_error, None);
-        assert_eq!(status.purchase_url, OPEN_SOURCE_URL);
+        assert_eq!(status.purchase_url, SOURCE_AVAILABLE_URL);
         assert!(!is_allowed_merchant_with("live", None, None, "biz", "pdt"));
     }
 
@@ -214,17 +214,17 @@ mod tests {
     fn paid_activation_and_deactivation_are_closed() {
         let mgr = LicenseManager::new(PathBuf::from("unused.json"));
         let act_err = block_on_ready(mgr.activate("ANY-KEY".to_string())).unwrap_err();
-        assert!(act_err.starts_with("OPEN_SOURCE_FREE"));
+        assert!(act_err.starts_with("SOURCE_AVAILABLE_FREE"));
 
         let deact_err = block_on_ready(mgr.deactivate(Some("inst_1".to_string()))).unwrap_err();
-        assert!(deact_err.starts_with("OPEN_SOURCE_FREE"));
+        assert!(deact_err.starts_with("SOURCE_AVAILABLE_FREE"));
 
         let deact_all_err = block_on_ready(mgr.deactivate_all()).unwrap_err();
-        assert!(deact_all_err.starts_with("OPEN_SOURCE_FREE"));
+        assert!(deact_all_err.starts_with("SOURCE_AVAILABLE_FREE"));
 
         let validated = block_on_ready(mgr.validate());
         assert_eq!(validated.state, "active");
         assert!(validated.unlocked);
-        assert_eq!(validated.environment, "open_source");
+        assert_eq!(validated.environment, "source_available");
     }
 }

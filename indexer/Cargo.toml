@@ -2,7 +2,7 @@
 name = "findex-index"
 version = "0.2.2"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 
 [dependencies]
 libc = "0.2"

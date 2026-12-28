@@ -962,10 +962,10 @@ const mockLicenseListeners = new Set<(status: LicenseStatus) => void>()
 const mockLicenseState: LicenseStatus = {
   state: 'active',
   unlocked: true,
-  environment: 'open_source',
+  environment: 'source_available',
   key: null,
   keyMasked: null,
-  productName: 'Findex Open Source (MIT)',
+  productName: 'Findex Source-Available (MITNC-1.0)',
   customerEmail: null,
   trialDaysTotal: 0,
   trialEndsAt: 0,
@@ -990,7 +990,7 @@ export const licenseApi = {
   activate(key: string): Promise<LicenseStatus> {
     if (!isTauriRuntime()) {
       return Promise.reject(
-        'OPEN_SOURCE_FREE: Paid licensing is closed; Findex is free and open source under the MIT License.',
+        'SOURCE_AVAILABLE_FREE: Paid licensing is closed; Findex is free, with source available under MITNC-1.0 (MIT + No Claude).',
       )
     }
     return call('license_activate', { key })
@@ -1002,7 +1002,7 @@ export const licenseApi = {
   deactivate(instanceId?: string): Promise<LicenseStatus> {
     if (!isTauriRuntime()) {
       return Promise.reject(
-        'OPEN_SOURCE_FREE: Paid licensing is closed; Findex is free and open source under the MIT License.',
+        'SOURCE_AVAILABLE_FREE: Paid licensing is closed; Findex is free, with source available under MITNC-1.0 (MIT + No Claude).',
       )
     }
     return call('license_deactivate', { instanceId: instanceId ?? null })
@@ -1010,7 +1010,7 @@ export const licenseApi = {
   deactivateAll(): Promise<LicenseStatus> {
     if (!isTauriRuntime()) {
       return Promise.reject(
-        'OPEN_SOURCE_FREE: Paid licensing is closed; Findex is free and open source under the MIT License.',
+        'SOURCE_AVAILABLE_FREE: Paid licensing is closed; Findex is free, with source available under MITNC-1.0 (MIT + No Claude).',
       )
     }
     return call('license_deactivate_all')

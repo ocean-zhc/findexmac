@@ -5,31 +5,31 @@
 <h1 align="center">Findex（寻迹）</h1>
 
 <p align="center">
-  <strong>100% 免费开源本地文件搜索应用（macOS）</strong>，结合 EmbeddingGemma 2 多模态语义与 Rust 0.12 ms 全盘索引，支持照片、截图 OCR、PDF、音视频与代码离线检索。
+  <strong>100% 免费使用、源码可用的本地文件搜索应用（macOS）</strong>，结合 EmbeddingGemma 2 多模态语义与 Rust 0.12 ms 全盘索引，支持照片、截图 OCR、PDF、音视频与代码离线检索。
 </p>
 
 <p align="center">
   <a href="https://findexmac.com/"><strong>macOS 官网：findexmac.com</strong></a> ·
   <a href="https://findexmac.com/win"><strong>Windows 官网：findexmac.com/win</strong></a> ·
-  <a href="https://github.com/ocean-zhc/findexwin">Windows 开源仓库</a> ·
-  <a href="LICENSE">MIT License</a>
+  <a href="https://github.com/ocean-zhc/findexwin">Windows 源码仓库</a> ·
+  <a href="LICENSE">MIT + No Claude License (MITNC-1.0)</a>
 </p>
 
 <p align="center">
-  <strong>永久免费 · MIT 开源 · 无试用期、无付费墙、无激活码 · 完全本地离线</strong>（原付费结账与授权校验已永久锁定关闭）
+  <strong>永久免费 · MITNC-1.0 源码许可 · 无试用期、无付费墙、无激活码 · 完全本地离线</strong>（原付费结账与授权校验已永久锁定关闭）
 </p>
 
 <p align="center">
   <img src="docs/window-results-dark.png" width="800" alt="Findex macOS Liquid Glass 深色搜索窗口，融合文件名、正文与多模态语义结果" />
 </p>
 
-## 官网与开源仓库
+## 官网与项目仓库
 
 - **macOS 官网**：[https://findexmac.com/](https://findexmac.com/)
 - **Windows 官网**：[https://findexmac.com/win](https://findexmac.com/win)
 - **macOS 仓库**：[https://github.com/ocean-zhc/findexmac](https://github.com/ocean-zhc/findexmac)
 - **Windows 仓库**：[https://github.com/ocean-zhc/findexwin](https://github.com/ocean-zhc/findexwin)
-- **开源协议**：[MIT License](LICENSE)（所有功能永久免费开放，不设试用期限，无需注册账号或输入密钥）
+- **项目许可**：[MIT + No Claude License (MITNC-1.0)](LICENSE)（所有功能永久免费使用，不设试用期限，无需注册账号或输入密钥）
 
 ## 核心能力
 
@@ -49,7 +49,7 @@
 
 ## macOS 安装说明（未公证 / 无开发者签名）
 
-开源构建的 macOS `.dmg` 仅做 Apple Silicon 运行所需的本地 ad-hoc 签名，**未进行 Apple Developer ID 签名与公证**。首次从下载的 DMG 拖入 `/Applications` 后，若系统弹出“已损坏”或“无法验证开发者”，请在终端执行一次以下命令清除隔离属性：
+源码可用版本的 macOS `.dmg` 仅做 Apple Silicon 运行所需的本地 ad-hoc 签名，**未进行 Apple Developer ID 签名与公证**。首次从下载的 DMG 拖入 `/Applications` 后，若系统弹出“已损坏”或“无法验证开发者”，请在终端执行一次以下命令清除隔离属性：
 
 ```bash
 xattr -cr /Applications/Findex.app
@@ -97,7 +97,7 @@ npm run build:4k     # 渲染 4K 成品（输出至 promo-video/out/，已忽略
 
 ## 请我喝杯咖啡 ☕
 
-Findex 坚持以 MIT 协议完全免费开源，所有功能永久免费、无试用期、无付费墙。如果它帮你找回过重要文件、省下了不少时间，欢迎点个 **Star ⭐**，或者自愿请作者喝杯咖啡，支持 macOS 与 Windows 双端持续维护与迭代：
+Findex 所有功能永久免费、无试用期、无付费墙。如果它帮你找回过重要文件、省下了不少时间，欢迎点个 **Star ⭐**，或者自愿请作者喝杯咖啡，支持 macOS 与 Windows 双端持续维护与迭代：
 
 <table>
   <tr>
@@ -116,7 +116,7 @@ Findex 坚持以 MIT 协议完全免费开源，所有功能永久免费、无�
 
 ## 许可证与致谢
 
-本项目以 [MIT License](LICENSE) 开源，永久免费使用。
+本项目采用 [MIT + No Claude License (MITNC-1.0)](LICENSE)。该许可允许排除方以外的使用者商业使用；Anthropic、其关联方及代表它们工作的人员和系统不获授权，具体定义见许可证第 2 节。它不是非商业许可，也不是 OSI 认可的开源许可证。
 
 - 本地多模态向量推理使用 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) 与 Google DeepMind 的 EmbeddingGemma 2（Apache 2.0）。
 - 完整第三方许可证声明见 [core/Resources/Acknowledgements.txt](core/Resources/Acknowledgements.txt)。
