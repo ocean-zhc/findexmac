@@ -8,8 +8,16 @@ import Foundation
 extension AudioExtractor {
     /// Decodes audio (a file, or a video's soundtrack) to 16 kHz mono and writes `window`-second WAV pieces `hop`
     /// seconds apart, skipping silent ones. One model input ignores anything past 30 s, so windows stay ≤ 30 s.
-    /// Streams: memory stays at one window, even for a 3-hour podcast.
-    static func windows(of url: URL, window: Double, hop: Double, minimum: Double = 2, to folder: URL) async throws
+    /// Streams: memory stays at one window, even for a 3-hour podcast. When `onPCMFloat` is provided, contiguous
+    /// non-overlapping 16 kHz mono Float32 samples in [-1, 1] are forwarded in the same decode pass (for ASR).
+    static func windows(
+        of url: URL,
+        window: Double,
+        hop: Double,
+        minimum: Double = 2,
+        to folder: URL,
+        onPCMFloat: (@Sendable ([Float]) -> Void)? = nil
+    ) async throws
         -> (pieces: [MediaPiece], duration: Double) {
         let asset = AVURLAsset(url: url)
         guard let track = try await asset.loadTracks(withMediaType: .audio).first else { return ([], 0) }
@@ -42,6 +50,12 @@ extension AudioExtractor {
             var chunk = [Int16](repeating: 0, count: length / 2)
             _ = chunk.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length,
                                                                           destination: $0.baseAddress!) }
+            if let onPCMFloat {
+                var floats = [Float]()
+                floats.reserveCapacity(chunk.count)
+                for sample in chunk { floats.append(Float(sample) / 32768.0) }
+                onPCMFloat(floats)
+            }
             buffer.append(contentsOf: chunk)
             while buffer.count >= windowSamples {
                 try emit(windowSamples)

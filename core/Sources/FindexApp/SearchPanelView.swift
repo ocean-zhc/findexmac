@@ -31,6 +31,9 @@ struct SearchPanelView: View {
                 controller.field = $0
             }
             if controller.session.searching { ProgressView().controlSize(.small) }
+            VoiceSearchControls(voice: controller.voice) { text, _ in
+                controller.query = text
+            }
             Button { controller.openInWindow() } label: {
                 Image(systemName: "arrow.up.left.and.arrow.down.right")
             }
@@ -204,6 +207,50 @@ struct ThumbnailView: View {
             if image == nil {
                 image = await Thumbnails.shared.load(url, side: side, scale: scale)
             }
+        }
+    }
+}
+
+/// Compact language switcher (`中`/`EN`) and offline TinyASR microphone toggle for native search bars.
+struct VoiceSearchControls: View {
+    @Bindable var voice: VoiceController
+    let onTranscript: (String, Bool) -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button {
+                voice.setLanguage(voice.language == "zh" ? "en" : "zh")
+            } label: {
+                Text(voice.language == "zh" ? "中" : "EN")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.primary.opacity(0.08)))
+            }
+            .buttonStyle(.plain)
+            .help(L("Switch voice recognition language"))
+            .accessibilityLabel(L("Switch voice recognition language"))
+
+            Button {
+                voice.toggleListening(onTranscript: onTranscript)
+            } label: {
+                if voice.asrDownloading || voice.asrVerifying {
+                    ProgressView().controlSize(.small).frame(width: 22, height: 22)
+                } else {
+                    Image(systemName: voice.isListening ? "mic.fill" : "mic")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(voice.isListening ? AnyShapeStyle(Color.red) : AnyShapeStyle(.secondary))
+                        .frame(width: 22, height: 22)
+                        .background(
+                            Circle()
+                                .fill(voice.isListening ? Color.red.opacity(0.16 + voice.audioLevel * 0.25) : Color.clear)
+                        )
+                }
+            }
+            .buttonStyle(.plain)
+            .help(voice.isListening ? L("Stop voice search") : voice.asrReady ? L("Voice search (TinyASR offline)") : voice.statusText)
+            .accessibilityLabel(voice.isListening ? L("Stop voice search") : L("Voice search"))
         }
     }
 }

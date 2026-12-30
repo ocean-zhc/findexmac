@@ -33,6 +33,7 @@ import { ResultContextMenu, type ContextMenuState } from '@/components/ResultCon
 import { ResultGridCard } from '@/components/ResultGridCard'
 import { ResultRow } from '@/components/ResultRow'
 import { SearchOptionsPopover } from '@/components/SearchOptionsPopover'
+import { VoiceInputButton } from '@/components/VoiceInputButton'
 import { GlassButton } from '@/components/liquid-glass/glass-button'
 import {
   GlassButtonGroup,
@@ -845,6 +846,12 @@ export function SearchWindow({
               }
             />
           </div>
+
+          <VoiceInputButton
+            onTranscript={(text) => {
+              commitQuery(text).catch(() => {})
+            }}
+          />
 
           <GlassButtonGroup
             size="md"

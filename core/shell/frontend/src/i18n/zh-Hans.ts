@@ -551,4 +551,27 @@ export const zhHans: Record<string, string> = {
   'Official Website': '官方网站',
   'Source Code': '源码仓库',
   'GitHub': 'GitHub',
+  'Transcript': '转写台词',
+  'Matches what\'s said at %@': '匹配 %@ 处的语音内容',
+  'Speech Recognition (TinyASR)': '语音识别（TinyASR）',
+  'Offline speech recognition powered by Telegram TinyASR (Apache-2.0, ~76 MB). Downloaded on demand using the configured mirror.':
+    '基于 Telegram TinyASR（Apache-2.0，约 76 MB）的本地离线语音识别，按需通过当前配置的镜像源下载。',
+  'Transcribe audio and video': '音视频离线转写检索',
+  'Indexes spoken words with timestamps for exact keyword search.':
+    '为音频与视频音轨生成带时间戳的文字索引，支持精确关键词搜索与定位播放。',
+  'Voice search language': '语音搜索语言',
+  'Chinese (Mandarin)': '中文（普通话）',
+  'Download Speech Model (~76 MB)': '下载语音模型（约 76 MB）',
+  'Downloading TinyASR speech models (~76 MB)…': '正在下载 TinyASR 语音模型（约 76 MB）…',
+  'Downloading speech model · %lld%%': '正在下载语音模型 · %lld%%',
+  'Speech model ready': '语音模型已就绪',
+  'Speech model download failed': '语音模型下载失败',
+  'Switch voice recognition language': '切换语音识别语言',
+  'Voice search': '语音搜索',
+  'Stop voice search': '停止语音搜索',
+  'Voice search (TinyASR offline)': '语音搜索（TinyASR 离线）',
+  'Download speech model and start voice search (~76 MB)': '下载语音模型并开始语音搜索（约 76 MB）',
+  'Microphone access denied. Enable it in System Settings → Privacy & Security → Microphone.':
+    '麦克风权限未开启，请前往“系统设置 → 隐私与安全性 → 麦克风”允许 Findex 访问。',
+  'Voice input failed': '语音输入失败',
 }

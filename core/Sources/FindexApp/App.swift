@@ -57,6 +57,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        app?.voice.shutdown()
+    }
+
     /// Another copy is running (a second copy of the app, launched from elsewhere). Dev and test runs, which keep their
     /// own settings, index and models (`-defaultsSuite`), run alongside an installed Findex that's in use.
     private func isAlreadyRunning() -> Bool {

@@ -71,7 +71,7 @@ struct ResultRow: Identifiable, Equatable {
         switch segment {
         case .page, .pageImage: return L("p. \(Int(loc))")
         case .frame: return Self.clock(loc)
-        case .audio: return kind == .video ? "♪ \(Self.clock(loc))" : Self.clock(loc)
+        case .audio, .transcript: return kind == .video ? "♪ \(Self.clock(loc))" : Self.clock(loc)
         case .lines: return Int(loc) == Int(locEnd ?? loc) ? L("L\(Int(loc))") : L("L\(Int(loc))–\(Int(locEnd ?? loc))")
         case .cells: return span
         default: return nil
@@ -96,7 +96,13 @@ struct ResultRow: Identifiable, Equatable {
 
     /// Why it's here, in a few words: "Matches the picture", "Matches the frame at 0:06".
     var reason: String {
-        guard matchedMeaning else { return matchedWords ? L("Has your words") : L("Matches its name") }
+        guard matchedMeaning else {
+            if segment == .transcript {
+                let place = loc.map(Self.clock) ?? ""
+                return L("Matches what's said at \(place)")
+            }
+            return matchedWords ? L("Has your words") : L("Matches its name")
+        }
         let place = loc.map(Self.clock) ?? ""
         let page = loc.map { L("page \(Int($0))") } ?? L("a page")
         switch segment {
@@ -104,6 +110,7 @@ struct ResultRow: Identifiable, Equatable {
         case .ocr: return L("Matches the text in it")
         case .frame: return L("Matches the frame at \(place)")
         case .audio: return kind == .video ? L("Matches the sound at \(place)") : L("Matches what's heard at \(place)")
+        case .transcript: return L("Matches what's said at \(place)")
         case .page: return L("Matches the text on \(page)")
         case .pageImage: return L("Matches \(page)")
         case .chunk: return L("Matches its text")

@@ -142,6 +142,7 @@ nonisolated final class Engine: @unchecked Sendable {
     private var excludedTypes: [String]
     private var codeRoots: [URL]
     private var codeExcluded: [URL]
+    private var audioTranscription: Bool
 
     // indexQueue only
     /// Code search was turned off: the code index goes once no helper has it open.
@@ -180,6 +181,7 @@ nonisolated final class Engine: @unchecked Sendable {
         excludedTypes = settings.excludedTypes
         codeRoots = settings.codeRoots
         codeExcluded = settings.codeExcluded
+        audioTranscription = settings.audioTranscription
         codeQuietSeconds = settings.codeQuietSeconds
         pruneWanted = !settings.roots.isEmpty
         self.backfillBlocker = backfillBlocker
@@ -483,12 +485,25 @@ nonisolated final class Engine: @unchecked Sendable {
         if helper != nil { send("sync") } else { startHelper() }
     }
 
+    func setAudioTranscription(_ enabled: Bool) {
+        lock.withLock { audioTranscription = enabled }
+        log("audio transcription: \(enabled ? "on" : "off")")
+        indexQueue.async { [self] in
+            if helper != nil {
+                restartHelper = true
+                stopHelper()
+            } else {
+                startHelper()
+            }
+        }
+    }
+
     /// Starts `findex-engine index-service` unless one is running (or indexing is paused). It syncs first, indexes up to
     /// 50 new files on any power source, then the backfill if the power policy allows; it exits a minute after
     /// its last file. Before the model has downloaded it only syncs (file names become searchable) and exits.
     private func startHelper() {
-        let (roots, excluded, types, paused, backfill): ([URL], [URL], [String], Bool, Bool) = lock.withLock {
-            (self.roots, self.excluded, self.excludedTypes, self.paused || heldUntil != nil, backfillBlocker == nil)
+        let (roots, excluded, types, paused, backfill, transcribe): ([URL], [URL], [String], Bool, Bool, Bool) = lock.withLock {
+            (self.roots, self.excluded, self.excludedTypes, self.paused || heldUntil != nil, backfillBlocker == nil, self.audioTranscription)
         }
         let (codeRoots, codeExcluded) = lock.withLock { (self.codeRoots, self.codeExcluded) }
         guard helper == nil, !paused else {
@@ -507,6 +522,7 @@ nonisolated final class Engine: @unchecked Sendable {
         process.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/findex-engine")
         var arguments = ["index-service", "--index", indexDirectory.path]
         if backfill { arguments.append("--backfill") }
+        if transcribe { arguments.append("--transcribe-audio") }
         if pruneWanted { arguments.append("--prune") }
         for folder in excluded { arguments += ["--exclude", folder.path] }
         for type in types { arguments += ["--exclude-ext", type] }

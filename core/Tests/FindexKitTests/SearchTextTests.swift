@@ -179,4 +179,22 @@ import Testing
         let bullets = String(repeating: "\u{F0B7} Item one of the slide\n", count: 6)
         #expect(PageTextProblem.check(bullets) == nil)
     }
+
+    @Test func cjkBigramsIndexSearchAndHighlightTranscripts() throws {
+        let store = try IndexStore(directory: folder)
+        let id = try store.insert(Candidate(path: "/audio/meeting.m4a", kind: .audio, size: 1, mtime: 1, inode: 99, device: 1))
+        try store.addSegment(file: id, kind: .transcript, modality: .none, loc: 42.5, locEnd: 51.0,
+                             excerpt: "今天讨论数据库迁移方案和 Findex 搜索性能。",
+                             text: "今天讨论数据库迁移方案和 Findex 搜索性能。")
+        let searcher = try Searcher(store: store, loadVectors: false)
+        let zhHits = try searcher.search("数据库迁移", queryVector: nil)
+        #expect(zhHits.map(\.path) == ["/audio/meeting.m4a"])
+        #expect(zhHits.first?.segment == .transcript)
+        #expect(zhHits.first?.loc == 42.5)
+        #expect(zhHits.first?.excerpt?.contains("«数据库迁移»") == true)
+
+        let mixedHits = try searcher.search("Findex 搜索", queryVector: nil)
+        #expect(mixedHits.map(\.path) == ["/audio/meeting.m4a"])
+        #expect(SearchText.ftsIndexed("Findex数据库") == "Findex 数据 据库")
+    }
 }

@@ -252,3 +252,17 @@
 "Custom mirror placeholder" = "https://hf-mirror.com 或自定义目录 URL";
 "Apply" = "应用";
 "Enter a valid custom mirror URL" = "请输入有效的自定义镜像地址（http:// 或 https://）";
+"Speech Recognition (TinyASR)" = "语音识别（TinyASR）";
+"Transcribe audio and video" = "音视频离线转写检索";
+"Indexes spoken words with timestamps for exact keyword search." = "为音频与视频音轨生成带时间戳的文字索引，支持精确关键词搜索与定位播放。";
+"Voice search language" = "语音搜索语言";
+"Chinese (Mandarin)" = "中文（普通话）";
+"Downloading speech model · %lld%%" = "正在下载语音模型 · %lld%%";
+"Download failed" = "下载失败";
+"Switch voice recognition language" = "切换语音识别语言";
+"Voice search" = "语音搜索";
+"Stop voice search" = "停止语音搜索";
+"Voice search (TinyASR offline)" = "语音搜索（TinyASR 离线）";
+"Microphone access denied. Enable it in System Settings → Privacy & Security → Microphone." = "麦克风权限未开启，请前往“系统设置 → 隐私与安全性 → 麦克风”允许 Findex 访问。";
+"Voice input failed" = "语音输入失败";
+"Matches what's said at %@" = "匹配 %@ 处的语音内容";

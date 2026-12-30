@@ -200,6 +200,141 @@ func importModel(_ args: Arguments) throws -> Int32 {
     return 0
 }
 
+/// `findex-engine asr-status [--to DIR]`: reports whether Telegram TinyASR models are ready on disk.
+func asrStatus(_ args: Arguments) throws -> Int32 {
+    let modelsDir = args.values["--to"].map(Arguments.folderURL) ?? ModelFiles.installed
+    let missing = ASRModelFiles.missing(in: modelsDir).map(\.localName)
+    emit([
+        "ready": missing.isEmpty,
+        "missing": missing,
+        "bytes_on_disk": ASRModelFiles.bytesOnDisk(in: modelsDir),
+        "total_bytes": ASRModelFiles.totalBytes,
+        "folder": ASRModelFiles.directory(under: modelsDir).path,
+    ])
+    return 0
+}
+
+/// `findex-engine download-asr [--to DIR] [--source auto|hf-mirror|huggingface|custom] [--mirror URL]`:
+/// downloads, verifies (SHA-256), and atomically gunzips Telegram TinyASR models into `<DIR>/tinyasr/`.
+func downloadASR(_ args: Arguments) throws -> Int32 {
+    let modelsDir = args.values["--to"].map(Arguments.folderURL) ?? ModelFiles.installed
+    let dir = ASRModelFiles.directory(under: modelsDir)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    var dirResource = dir
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? dirResource.setResourceValues(values)
+
+    let missing = ASRModelFiles.missing(in: modelsDir)
+    if missing.isEmpty {
+        emit(["event": "done", "folder": dir.path])
+        return 0
+    }
+    let source = args.values["--source"].flatMap { ModelDownloadSource(rawValue: $0.lowercased()) }
+        ?? ModelFiles.configuredSource()
+    let customMirror = args.values["--mirror"] ?? ModelFiles.configuredCustomMirror()
+    let candidates = ModelFiles.downloadCandidates(source: source, customMirror: customMirror)
+    guard !candidates.isEmpty else {
+        emit(["event": "error", "message": "Invalid custom mirror URL"])
+        return 1
+    }
+
+    var done = ASRModelFiles.totalBytes - missing.reduce(0) { $0 + $1.bytes }
+    var activeSourceIndex = 0
+
+    for file in missing {
+        let descriptor = file.fetcherDescriptor
+        let final = dir.appendingPathComponent(file.localName)
+        var failures = 0
+        var roundFailures = 0
+        let responseTimeout: TimeInterval = candidates.count > 1 ? 12 : 25
+        while true {
+            let endpoint = candidates[activeSourceIndex]
+            guard let downloadURL = file.url(baseURL: endpoint.baseURL) else {
+                emit(["event": "error", "message": "Invalid mirror URL: \(endpoint.baseURL)"])
+                return 1
+            }
+            emit([
+                "event": "file",
+                "name": file.localName,
+                "bytes": file.bytes,
+                "from": "download",
+                "source": endpoint.id,
+                "mirror": endpoint.baseURL,
+            ])
+            switch fetch(descriptor, url: downloadURL, sourceID: endpoint.id, responseTimeout: responseTimeout,
+                         into: dir, before: done, totalAll: ASRModelFiles.totalBytes) {
+            case .downloaded(let partial):
+                emit(["event": "verifying", "name": file.localName])
+                guard (try? ModelFiles.sha256(of: partial)) == file.sha256 else {
+                    try? FileManager.default.removeItem(at: partial)
+                    failures += 1
+                    roundFailures += 1
+                    if candidates.count > 1 {
+                        activeSourceIndex = (activeSourceIndex + 1) % candidates.count
+                    }
+                    guard failures < 4 else {
+                        emit(["event": "error", "message": "\(file.remoteName) arrived damaged, please check the mirror"])
+                        return 1
+                    }
+                    let nextEndpoint = candidates[activeSourceIndex]
+                    emit([
+                        "event": "retry",
+                        "message": "\(file.remoteName) arrived damaged",
+                        "seconds": 0,
+                        "source": nextEndpoint.id,
+                        "switching": candidates.count > 1,
+                    ])
+                    continue
+                }
+                do {
+                    try ASRModelFiles.gunzip(from: partial, to: final)
+                    try? FileManager.default.removeItem(at: partial)
+                } catch {
+                    try? FileManager.default.removeItem(at: partial)
+                    emit(["event": "error", "message": "Failed to decompress \(file.remoteName): \(error.localizedDescription)"])
+                    return 1
+                }
+                done += file.bytes
+            case .failed(let message, let retry):
+                failures += 1
+                roundFailures += 1
+                let canSwitch = candidates.count > 1
+                if !retry && !(canSwitch && roundFailures < candidates.count) {
+                    emit(["event": "error", "message": message])
+                    return 1
+                }
+                guard failures <= max(20, candidates.count * 8) else {
+                    emit(["event": "error", "message": message])
+                    return 1
+                }
+                if canSwitch {
+                    activeSourceIndex = (activeSourceIndex + 1) % candidates.count
+                }
+                let nextEndpoint = candidates[activeSourceIndex]
+                let switchingNow = canSwitch && roundFailures < candidates.count
+                let round = max(1, (failures - 1) / max(1, candidates.count) + 1)
+                let seconds = switchingNow ? 0 : min(30, 1 << min(round, 5))
+                if !switchingNow { roundFailures = 0 }
+                emit([
+                    "event": "retry",
+                    "message": message,
+                    "seconds": seconds,
+                    "source": nextEndpoint.id,
+                    "switching": canSwitch,
+                ])
+                if seconds > 0 {
+                    Thread.sleep(forTimeInterval: Double(seconds))
+                }
+                continue
+            }
+            break
+        }
+    }
+    emit(["event": "done", "folder": dir.path])
+    return 0
+}
+
 /// One try at one file: blocks until `FileFetcher` is through with it.
 private func fetch(
     _ file: ModelFiles.File,
@@ -207,13 +342,14 @@ private func fetch(
     sourceID: String,
     responseTimeout: TimeInterval,
     into folder: URL,
-    before done: Int64
+    before done: Int64,
+    totalAll: Int64 = ModelFiles.totalBytes
 ) -> FileFetcher.Outcome {
     let finished = DispatchSemaphore(value: 0)
     let result = OutcomeBox()
     let fetcher = FileFetcher(file: file, folder: folder, url: url, responseTimeout: responseTimeout, progress: { written in
         emit(["event": "progress", "name": file.name, "bytes": written, "total": file.bytes,
-              "all_bytes": done + written, "all_total": ModelFiles.totalBytes, "source": sourceID])
+              "all_bytes": done + written, "all_total": totalAll, "source": sourceID])
     }, waiting: {
         emit(["event": "waiting"])
     }, done: { outcome in

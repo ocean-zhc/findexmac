@@ -1,6 +1,9 @@
 import FindexKit
 import Foundation
 import LlamaRuntime
+#if os(macOS)
+import TinyASRRuntime
+#endif
 
 // Findex's developer CLI. Every command works on an explicit index folder, so tests never touch the real one.
 
@@ -34,6 +37,11 @@ let usage = """
                                               the model files, from the Hugging Face cache or downloaded with
                                               resume and automatic mirror fallback (JSON lines: see DownloadModel)
       findex-engine import-model [--to DIR] <file>... verifies and imports manually downloaded model .gguf files into DIR
+      findex-engine asr-status [--to DIR]     whether TinyASR speech models are ready on disk (JSON)
+      findex-engine download-asr [--to DIR] [--source auto|hf-mirror|huggingface|custom] [--mirror URL]
+                                              downloads, verifies and decompresses TinyASR models (JSON lines)
+      findex-engine voice-service [--models DIR]
+                                              offline microphone voice input service (JSON lines)
 
     Options:
       --index DIR          index folder (default: Findex's Application Support folder; see `findex-engine status`)
@@ -42,6 +50,7 @@ let usage = """
       --kind K,K           screenshot, image, pdf, doc, audio, video
       --include-code       also index loose source code and data files as documents (outside code projects)
       --include-datasets   don't skip folders that look like datasets
+      --transcribe-audio   transcribe audio files and video soundtracks offline with TinyASR (when models are ready)
       --exclude DIR        don't index this folder (repeatable)
       --exclude-ext EXT    don't index files with this extension (repeatable, or comma-separated: "heic,txt")
       --reindex            drop vectors and embed everything again (after changing settings or model)
@@ -67,7 +76,7 @@ struct Arguments {
     var flags: Set<String> = []
     static let valued: Set<String> = ["--index", "--limit", "--kind", "-n", "--zgate", "--word-weight", "--new-limit",
                                       "--linger", "--shot-tokens", "--code-stretch", "--encoder-idle", "--to",
-                                      "--source", "--mirror",
+                                      "--source", "--mirror", "--models",
                                       "--memory-limit", "--time-limit", "--tries", "--when-quiet"]
     static let repeated: Set<String> = ["--exclude", "--exclude-ext", "--code-root", "--code-exclude"]
 
@@ -110,6 +119,7 @@ struct Arguments {
         options.code = code
         options.includeCode = flags.contains("--include-code")
         options.includeDatasets = flags.contains("--include-datasets")
+        options.transcribeAudio = flags.contains("--transcribe-audio")
         options.excludedFolders = (lists["--exclude"] ?? []).map { Self.folderURL($0).path }
         options.excludedExtensions = IndexOptions.extensions((lists["--exclude-ext"] ?? []).joined(separator: ","))
         if let tokens = values["--shot-tokens"].flatMap(Int.init) { options.screenshotBudget = tokens }
@@ -182,6 +192,7 @@ func location(_ hit: SearchHit) -> String {
     switch hit.segment {
     case .page, .pageImage: hit.loc.map { "p. \(Int($0))" } ?? ""
     case .audio, .frame: hit.loc.map { "at \(clock($0))" + (hit.segment == .audio ? " (sound)" : "") } ?? ""
+    case .transcript: hit.loc.map { "at \(clock($0)) (transcript)" } ?? ""
     case .chunk: hit.loc.map { "part \(Int($0))" } ?? ""
     case .lines: hit.loc.map { "lines \(Int($0))–\(Int(hit.locEnd ?? $0))" + (hit.focus.map { ", opens at \(Int($0))" } ?? "") } ?? ""
     case .cells: hit.loc.map { $0 == hit.locEnd ? "cell \(Int($0))" : "cells \(Int($0))–\(Int(hit.locEnd ?? $0))" } ?? ""
@@ -308,6 +319,18 @@ func index(_ args: Arguments) throws {
     let indexer = try Indexer(store: store, options: args.options, makeEmbedder: {
         try makeEmbedder(textOnly: false, log: store.directory.appendingPathComponent("worker.log"))
     })
+    #if os(macOS)
+    if args.options.transcribeAudio {
+        let modelsDir = ProcessInfo.processInfo.environment["FINDEX_MODELS"].map(Arguments.folderURL) ?? ModelFiles.installed
+        if ASRModelFiles.isReady(in: modelsDir) {
+            indexer.makeTranscriber = { TinyASREngine(modelsDirectory: modelsDir) }
+            let requeued = try store.requeueUntranscribedMedia()
+            if requeued > 0 { print("requeued \(requeued) media file(s) for speech transcription") }
+        } else {
+            print("note: --transcribe-audio skipped (TinyASR models not downloaded; run findex-engine download-asr)")
+        }
+    }
+    #endif
     indexer.embedderSource = embedderSource()
     indexer.costsFolder = store.directory
     try store.readAgainOnce()   // what older indexes couldn't read: picture/scan text, SVGs
@@ -425,6 +448,14 @@ func indexService(_ args: Arguments) throws -> Int32 {
     func part(_ file: String, options: IndexOptions, roots: [URL]) throws -> IndexService.Part {
         let store = try IndexStore(directory: args.indexFolder, file: file)
         let indexer = try Indexer(store: store, options: options, makeEmbedder: { try model.embedder() })
+        #if os(macOS)
+        if !options.code && options.transcribeAudio {
+            let modelsDir = ProcessInfo.processInfo.environment["FINDEX_MODELS"].map(Arguments.folderURL) ?? ModelFiles.installed
+            if ASRModelFiles.isReady(in: modelsDir) {
+                indexer.makeTranscriber = { TinyASREngine(modelsDirectory: modelsDir) }
+            }
+        }
+        #endif
         indexer.costsFolder = args.indexFolder   // what indexing costs here, for later estimates
         // A new app version may bring a new model: the index starts over by itself (keyword search on names goes on).
         indexer.embedderSource = embedderSource()
@@ -699,7 +730,7 @@ do {
         exit(0)
     }
     let args = try Arguments(raw.dropFirst())
-    if ["index-service", "worker", "search-service", "download-model"].contains(command)
+    if ["index-service", "worker", "search-service", "download-model", "download-asr", "voice-service"].contains(command)
         || command == "estimate" && args.flags.contains("--json") {
         ParentWatch.start()   // an app's helper goes when the app does
     }
@@ -734,6 +765,11 @@ do {
     case "search-service": exit(try searchService(args))
     case "download-model": exit(try downloadModel(args))
     case "import-model": exit(try importModel(args))
+    case "asr-status": exit(try asrStatus(args))
+    case "download-asr": exit(try downloadASR(args))
+    #if os(macOS)
+    case "voice-service": exit(try voiceService(args))
+    #endif
     default:
         print(usage)
         exit(2)

@@ -24,6 +24,106 @@ public enum SearchText {
         return String(scalars)
     }
 
+    /// True for CJK unified ideographs that have no spaces between words and need bigram indexing for FTS5.
+    public static func isCJK(_ scalar: Unicode.Scalar) -> Bool {
+        let v = scalar.value
+        return (0x4E00...0x9FFF).contains(v)
+            || (0x3400...0x4DBF).contains(v)
+            || (0xF900...0xFAFF).contains(v)
+            || (0x20000...0x2FA1F).contains(v)
+    }
+
+    public static func containsCJK(_ text: String) -> Bool {
+        text.unicodeScalars.contains(where: isCJK)
+    }
+
+    /// Expands contiguous CJK runs of length ≥ 2 into space-separated bigrams for SQLite FTS5 `unicode61`,
+    /// keeping non-CJK text intact. Example: "Findex数据库迁移" → "Findex 数据 据库 库迁 迁移".
+    public static func ftsIndexed(_ text: String) -> String {
+        let base = normalized(text)
+        guard containsCJK(base) else { return base }
+        var out = ""
+        out.reserveCapacity(base.count * 2)
+        var cjkRun: [Unicode.Scalar] = []
+
+        func flushCJK() {
+            guard !cjkRun.isEmpty else { return }
+            if !out.isEmpty, let last = out.unicodeScalars.last, !CharacterSet.whitespacesAndNewlines.contains(last) {
+                out.append(" ")
+            }
+            if cjkRun.count == 1 {
+                out.unicodeScalars.append(cjkRun[0])
+            } else {
+                for i in 0..<(cjkRun.count - 1) {
+                    if i > 0 { out.append(" ") }
+                    out.unicodeScalars.append(cjkRun[i])
+                    out.unicodeScalars.append(cjkRun[i + 1])
+                }
+            }
+            cjkRun.removeAll(keepingCapacity: true)
+        }
+
+        for scalar in base.unicodeScalars {
+            if isCJK(scalar) {
+                cjkRun.append(scalar)
+            } else {
+                let hadCJK = !cjkRun.isEmpty
+                flushCJK()
+                if hadCJK, !CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                    out.append(" ")
+                }
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        flushCJK()
+        return out
+    }
+
+    /// Splits a normalized token into CJK bigrams (if ≥ 2 contiguous CJK scalars) or keeps non-CJK / single-char runs.
+    public static func cjkSearchTerms(for token: String) -> [String] {
+        guard containsCJK(token) else { return [token] }
+        var out: [String] = []
+        var cjkRun: [Unicode.Scalar] = []
+        var otherRun: [Unicode.Scalar] = []
+
+        func flushCJK() {
+            guard !cjkRun.isEmpty else { return }
+            if cjkRun.count == 1 {
+                out.append(String(cjkRun[0]))
+            } else {
+                for i in 0..<(cjkRun.count - 1) {
+                    var pair = String.UnicodeScalarView()
+                    pair.append(cjkRun[i])
+                    pair.append(cjkRun[i + 1])
+                    out.append(String(pair))
+                }
+            }
+            cjkRun.removeAll(keepingCapacity: true)
+        }
+
+        func flushOther() {
+            guard !otherRun.isEmpty else { return }
+            var view = String.UnicodeScalarView()
+            view.append(contentsOf: otherRun)
+            let s = String(view)
+            if s.unicodeScalars.count >= 2 { out.append(s) }
+            otherRun.removeAll(keepingCapacity: true)
+        }
+
+        for scalar in token.unicodeScalars {
+            if isCJK(scalar) {
+                flushOther()
+                cjkRun.append(scalar)
+            } else {
+                flushCJK()
+                otherRun.append(scalar)
+            }
+        }
+        flushCJK()
+        flushOther()
+        return out
+    }
+
     /// True for words of scripts that attach endings to words (Bengali, Hindi, Arabic): keyword search matches them as
     /// prefixes, so "কুমির" finds "কুমিরও" and "مدرس" finds "مدرسة".
     public static func inflects(_ word: String) -> Bool {
@@ -65,6 +165,7 @@ public enum SearchText {
         let folded = Folded(text)
         let haystack = folded.text as NSString
         let prefix = inflects(word)
+        let allowSubstring = containsCJK(needle)
         var found: [Range<String.Index>] = []
         var searchRange = NSRange(location: 0, length: haystack.length)
         while found.count < 500 {
@@ -72,10 +173,10 @@ public enum SearchText {
             guard hit.location != NSNotFound else { break }
             searchRange = NSRange(location: hit.upperBound, length: haystack.length - hit.upperBound)
             guard var range = folded.original(hit) else { continue }
-            if range.lowerBound > text.startIndex, isWordCharacter(text[text.index(before: range.lowerBound)]) {
+            if !allowSubstring, range.lowerBound > text.startIndex, isWordCharacter(text[text.index(before: range.lowerBound)]) {
                 continue
             }
-            if range.upperBound < text.endIndex, isWordCharacter(text[range.upperBound]) {
+            if !allowSubstring, range.upperBound < text.endIndex, isWordCharacter(text[range.upperBound]) {
                 guard prefix else { continue }
                 var end = range.upperBound
                 while end < text.endIndex, isWordCharacter(text[end]) { end = text.index(after: end) }
@@ -92,19 +193,23 @@ public enum SearchText {
     public static func snippet(_ text: String, terms: [String], words: Int = 12) -> String? {
         let marks = terms.flatMap { matches(of: $0, in: text) }.sorted { $0.lowerBound < $1.lowerBound }
         guard let first = marks.first else { return nil }
-        // About `words` words, starting a few before the first match.
-        var start = first.lowerBound, before = 0
-        while start > text.startIndex, before < words / 3 {
+        // About `words` words, starting a few before the first match (capped by character count for unspaced CJK text).
+        var start = first.lowerBound, before = 0, beforeChars = 0
+        while start > text.startIndex, before < words / 3, beforeChars < 35 {
             start = text.index(before: start)
+            beforeChars += 1
             if text[start].isWhitespace, start < first.lowerBound, !text[text.index(after: start)].isWhitespace {
                 before += 1
             }
         }
-        if start > text.startIndex || text[start].isWhitespace { start = text.index(after: start) }
-        var end = first.upperBound, after = 0
-        while end < text.endIndex, after < words - before {
+        if (start > text.startIndex && text[start].isWhitespace) || (start == text.startIndex && text[start].isWhitespace) {
+            start = text.index(after: start)
+        }
+        var end = first.upperBound, after = 0, afterChars = 0
+        while end < text.endIndex, after < words - before, afterChars < 45 {
             if text[end].isWhitespace { after += 1 }
             end = text.index(after: end)
+            afterChars += 1
         }
         var out = start > text.startIndex ? "…" : ""
         var cursor = start

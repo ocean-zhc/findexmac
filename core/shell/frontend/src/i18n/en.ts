@@ -571,4 +571,27 @@ export const en: Record<string, string> = {
   'Official Website': 'Official Website',
   'Source Code': 'Source Code',
   'GitHub': 'GitHub',
+  'Transcript': 'Transcript',
+  'Matches what\'s said at %@': 'Matches what\'s said at %@',
+  'Speech Recognition (TinyASR)': 'Speech Recognition (TinyASR)',
+  'Offline speech recognition powered by Telegram TinyASR (Apache-2.0, ~76 MB). Downloaded on demand using the configured mirror.':
+    'Offline speech recognition powered by Telegram TinyASR (Apache-2.0, ~76 MB). Downloaded on demand using the configured mirror.',
+  'Transcribe audio and video': 'Transcribe audio and video',
+  'Indexes spoken words with timestamps for exact keyword search.':
+    'Indexes spoken words with timestamps for exact keyword search.',
+  'Voice search language': 'Voice search language',
+  'Chinese (Mandarin)': 'Chinese (Mandarin)',
+  'Download Speech Model (~76 MB)': 'Download Speech Model (~76 MB)',
+  'Downloading TinyASR speech models (~76 MB)…': 'Downloading TinyASR speech models (~76 MB)…',
+  'Downloading speech model · %lld%%': 'Downloading speech model · %lld%%',
+  'Speech model ready': 'Speech model ready',
+  'Speech model download failed': 'Speech model download failed',
+  'Switch voice recognition language': 'Switch voice recognition language',
+  'Voice search': 'Voice search',
+  'Stop voice search': 'Stop voice search',
+  'Voice search (TinyASR offline)': 'Voice search (TinyASR offline)',
+  'Download speech model and start voice search (~76 MB)': 'Download speech model and start voice search (~76 MB)',
+  'Microphone access denied. Enable it in System Settings → Privacy & Security → Microphone.':
+    'Microphone access denied. Enable it in System Settings → Privacy & Security → Microphone.',
+  'Voice input failed': 'Voice input failed',
 }

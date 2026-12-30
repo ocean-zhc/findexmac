@@ -22,6 +22,7 @@ public enum SegmentKind: String, Sendable {
     case pageImage = "page_image"  // a PDF page rendered as an image (scans, slides)
     case chunk            // a piece of a document's text
     case audio            // a window of audio (a file or a video's soundtrack)
+    case transcript       // speech-to-text transcript segment (keyword search only)
     case frame            // a video keyframe
     case lines            // a stretch of a code file: loc to loc_end are its first and last lines
     case cells            // a stretch of a notebook: loc to loc_end are its first and last cells, from 1
@@ -65,6 +66,9 @@ public struct IndexOptions: Sendable {
     public var frameInterval = 3.0         // seconds between sampled video frames (near-duplicates are dropped)
     public var audioWindow = 30.0          // the model silently ignores audio past 30 s of one input
     public var audioHop = 25.0
+    /// Transcribe audio files and video soundtracks offline (TinyASR) for keyword search & transcript previews.
+    /// Deliberately excluded from `fingerprint` so toggling it never resets image/PDF/document vectors.
+    public var transcribeAudio = false
     public var excludedFolders: [String] = []
     public var excludedExtensions: Set<String> = []
 

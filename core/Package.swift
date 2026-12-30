@@ -10,10 +10,12 @@ let vendor = "\(Context.packageDirectory)/Vendor"
 #if os(macOS)
 let llamaModule = "Sources/CLlama"                        // static llama.cpp with Metal (scripts/build-llama.sh)
 let llamaLink: [LinkerSetting] = [.unsafeFlags(["-L\(vendor)/llama/lib"])]
+let asrLink: [LinkerSetting] = [.unsafeFlags(["-L\(vendor)/tinyasr/lib"])]
 let engineDependencies: [Target.Dependency] = []
 let testDependencies: [Target.Dependency] = []
 let engineLink: [LinkerSetting] = []
 let portableTargets: [Target] = []
+let cliDependencies: [Target.Dependency] = ["FindexKit", "LlamaRuntime", "TinyASRRuntime"]
 #else
 // llama.cpp as shared libraries: ggml's backends (CPU, and CUDA or Vulkan when the machine has them) load at run time
 // from beside the helper (`LlamaEmbedder`), so one build runs anywhere. Dev builds find them in Vendor/.
@@ -61,6 +63,9 @@ let appDependencies: [Package.Dependency] = [
     .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.0"),
 ]
 let appTargets: [Target] = [
+    .systemLibrary(name: "CTinyASR", path: "Sources/CTinyASR"),
+    .target(name: "TinyASRRuntime", dependencies: ["CTinyASR", "FindexKit"], linkerSettings: asrLink),
+    .testTarget(name: "TinyASRRuntimeTests", dependencies: ["TinyASRRuntime"]),
     .target(name: "DiskIndexKit"),
     .testTarget(name: "DiskIndexKitTests", dependencies: ["DiskIndexKit"]),
     // The menubar + hotkey app. build.sh wraps it into build.noindex/Findex.app. (The product can't be called
@@ -77,6 +82,7 @@ let appTargets: [Target] = [
 let appProducts: [Product] = []
 let appDependencies: [Package.Dependency] = []
 let appTargets: [Target] = []
+let cliDependencies: [Target.Dependency] = ["FindexKit", "LlamaRuntime"]
 #endif
 
 let package = Package(
@@ -97,7 +103,7 @@ let package = Package(
         .target(name: "LlamaRuntime", dependencies: ["CLlama", "FindexKit"], linkerSettings: llamaLink),
         // Developer CLI: estimate / index / search / status / eval. Doubles as the eval harness, and the app runs it as
         // its indexing helper and its query encoder.
-        .executableTarget(name: "findex-engine", dependencies: ["FindexKit", "LlamaRuntime"]),
+        .executableTarget(name: "findex-engine", dependencies: cliDependencies),
         // Pictures/ holds ImageTests' pictures (scripts/testbed/make_test_pictures.swift) and Videos/ VideoTests' video,
         // read by path.
         .testTarget(name: "FindexKitTests", dependencies: ["FindexKit"] + testDependencies, exclude: ["Pictures", "Videos"]),

@@ -22,6 +22,7 @@ mod settings;
 mod status;
 mod tray_icon;
 mod updates;
+mod voice;
 mod watcher;
 mod wayland;
 
@@ -81,6 +82,10 @@ struct Shell {
     model: ModelDownload,
     /// The model for the setup window and the tray: {"state": "checking|downloading|waiting|ready|failed", …}.
     model_state: Mutex<Value>,
+    /// Optional TinyASR speech recognition models (on-demand download) and live microphone service.
+    asr_download: ModelDownload,
+    asr_state: Mutex<Value>,
+    voice: voice::VoiceService,
     /// What indexing is doing, from the index helper's events (status.rs).
     status: Mutex<Status>,
     watcher: Mutex<Option<FolderWatcher>>,
@@ -215,6 +220,38 @@ impl Shell {
         self.launch(args, "model.log")
     }
 
+    /// `download-asr`: fetches, verifies and decompresses Telegram TinyASR models into `<modelsDir>/tinyasr/`.
+    fn download_asr_launch(&self) -> Launch {
+        let (source, mirror) = {
+            let settings = self.settings.lock().unwrap();
+            (settings.model_source.clone(), settings.model_mirror_url.clone())
+        };
+        let mut args = vec!["download-asr".to_string()];
+        if let Some(models) = &self.options.models {
+            args.extend(["--to".to_string(), models.display().to_string()]);
+        }
+        args.extend(["--source".to_string(), source.clone()]);
+        if source == "custom" && !mirror.trim().is_empty() {
+            args.extend(["--mirror".to_string(), mirror.trim().to_string()]);
+        }
+        self.launch(args, "asr.log")
+    }
+
+    /// `voice-service`: offline microphone streaming speech recognition helper.
+    fn voice_launch(&self) -> Launch {
+        let mut args = vec!["voice-service".to_string()];
+        if let Some(models) = &self.options.models {
+            args.extend(["--models".to_string(), models.display().to_string()]);
+        }
+        Launch {
+            program: self.options.helper.clone(),
+            args,
+            env: self.helper_env(),
+            log: Some(self.logs.join("voice.log")),
+            background: false,
+        }
+    }
+
     /// What every helper gets: where the model is, UI language, mirror config, and `FINDEX_DEVICE=cpu` when chosen.
     fn helper_env(&self) -> Vec<(String, String)> {
         let mut env: Vec<(String, String)> =
@@ -251,6 +288,9 @@ impl Shell {
         let mut args = vec!["index-service".to_string(), "--backfill".to_string()];
         if self.prune.swap(false, Ordering::SeqCst) {
             args.push("--prune".into());
+        }
+        if settings.audio_transcription {
+            args.push("--transcribe-audio".to_string());
         }
         args.extend(self.index_arguments());
         args.extend(folder_arguments(&settings, &self.code_folders()));
@@ -1123,6 +1163,9 @@ fn reveal(app: AppHandle, path: String) -> Result<(), String> {
 
 #[tauri::command]
 fn hide_panel(app: AppHandle) {
+    if let Some(shell) = app.try_state::<Arc<Shell>>() {
+        let _ = shell.voice.stop_listening();
+    }
     flush_panel_place(&app);
     if let Some(panel) = panel_window(&app) {
         let _ = panel.hide();
@@ -1366,6 +1409,180 @@ fn download_model(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), St
         return Ok(());
     }
     restart_model_download(&app, &shell)
+}
+
+fn asr_model_event(app: &AppHandle, event: Value) {
+    let Some(shell) = app.try_state::<Arc<Shell>>() else { return };
+    let next = match event["event"].as_str().unwrap_or("") {
+        "file" => json!({
+            "state": "downloading",
+            "name": event["name"],
+            "source": event["source"],
+            "mirror": event["mirror"],
+            "bytes": shell.asr_state.lock().unwrap()["bytes"].as_u64().unwrap_or(0),
+            "total": shell.asr_state.lock().unwrap()["total"].as_u64().unwrap_or(76_464_220),
+        }),
+        "progress" => json!({
+            "state": "downloading",
+            "name": event["name"],
+            "bytes": event["all_bytes"],
+            "total": event["all_total"],
+            "source": event["source"],
+        }),
+        "verifying" => json!({
+            "state": "checking",
+            "name": event["name"],
+        }),
+        "retry" => json!({
+            "state": "downloading",
+            "switching": event["switching"],
+            "source": event["source"],
+            "message": event["message"],
+        }),
+        "done" => {
+            let ready = json!({ "state": "ready", "ready": true });
+            *shell.asr_state.lock().unwrap() = ready.clone();
+            let _ = app.emit("asr-model-state", ready);
+            if shell.settings.lock().unwrap().audio_transcription {
+                run_index(app);
+            }
+            return;
+        }
+        "error" => json!({
+            "state": "failed",
+            "ready": false,
+            "message": event["message"],
+        }),
+        "stopped" => {
+            let cur = shell.asr_state.lock().unwrap()["state"].as_str().unwrap_or("").to_string();
+            if cur == "ready" {
+                return;
+            }
+            json!({ "state": "needed", "ready": false })
+        }
+        _ => return,
+    };
+    *shell.asr_state.lock().unwrap() = next.clone();
+    let _ = app.emit("asr-model-state", next);
+}
+
+#[tauri::command]
+async fn asr_status(shell: State<'_, Arc<Shell>>) -> Result<Value, String> {
+    let helper = shell.options.helper.clone();
+    let env = shell.helper_env();
+    let models_dir = shell.options.models.clone();
+    let disk = tauri::async_runtime::spawn_blocking(move || {
+        voice::query_asr_status(&helper, &env, models_dir.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let ready = disk["ready"].as_bool().unwrap_or(false);
+    let dl_state = shell.asr_state.lock().unwrap().clone();
+    let state_str = if ready {
+        "ready"
+    } else if matches!(dl_state["state"].as_str(), Some("downloading" | "checking" | "failed")) {
+        dl_state["state"].as_str().unwrap_or("needed")
+    } else {
+        "needed"
+    };
+    let settings = shell.settings.lock().unwrap().clone();
+    let default_lang = if !settings.voice_language.is_empty() {
+        settings.voice_language
+    } else if settings.language == "zh-Hans" {
+        "zh".to_string()
+    } else {
+        "en".to_string()
+    };
+    Ok(json!({
+        "state": state_str,
+        "ready": ready,
+        "bytes": dl_state["bytes"].as_u64().or_else(|| disk["bytes_on_disk"].as_u64()).unwrap_or(0),
+        "total": disk["total_bytes"].as_u64().unwrap_or(76_464_220),
+        "folder": disk["folder"],
+        "missing": disk["missing"],
+        "message": dl_state["message"],
+        "audioTranscription": settings.audio_transcription,
+        "voiceLanguage": default_lang,
+    }))
+}
+
+#[tauri::command]
+fn download_asr_models(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
+    let cur = shell.asr_state.lock().unwrap()["state"].as_str().unwrap_or("").to_string();
+    if matches!(cur.as_str(), "downloading" | "checking") {
+        return Ok(());
+    }
+    shell.asr_download.stop();
+    let initial = json!({ "state": "checking", "ready": false, "total": 76_464_220 });
+    *shell.asr_state.lock().unwrap() = initial.clone();
+    let _ = app.emit("asr-model-state", initial);
+    if let Err(err) = shell.asr_download.run(&shell.download_asr_launch()) {
+        asr_model_event(&app, json!({ "event": "error", "message": err }));
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_audio_transcription(app: AppHandle, shell: State<'_, Arc<Shell>>, enabled: bool) -> Result<(), String> {
+    {
+        let mut settings = shell.settings.lock().unwrap();
+        settings.audio_transcription = enabled;
+        settings
+            .save(&shell.settings_path)
+            .map_err(|e| format!("can't save the settings: {e}"))?;
+    }
+    emit_settings_changed(&app, &shell);
+    if enabled {
+        let ready = voice::query_asr_status(&shell.options.helper, &shell.helper_env(), shell.options.models.as_deref())["ready"]
+            .as_bool()
+            .unwrap_or(false);
+        if ready {
+            run_index(&app);
+        } else {
+            let _ = download_asr_models(app.clone(), shell);
+        }
+    } else {
+        run_index(&app);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_voice_language(app: AppHandle, shell: State<'_, Arc<Shell>>, lang: String) -> Result<(), String> {
+    if lang != "zh" && lang != "en" {
+        return Err(format!("Unsupported voice language: {lang}"));
+    }
+    {
+        let mut settings = shell.settings.lock().unwrap();
+        settings.voice_language = lang;
+        settings
+            .save(&shell.settings_path)
+            .map_err(|e| format!("can't save the settings: {e}"))?;
+    }
+    emit_settings_changed(&app, &shell);
+    Ok(())
+}
+
+#[tauri::command]
+fn voice_start(app: AppHandle, shell: State<'_, Arc<Shell>>, lang: Option<String>) -> Result<(), String> {
+    let chosen = lang.unwrap_or_else(|| {
+        let settings = shell.settings.lock().unwrap();
+        if !settings.voice_language.is_empty() {
+            settings.voice_language.clone()
+        } else if settings.language == "zh-Hans" {
+            "zh".to_string()
+        } else {
+            "en".to_string()
+        }
+    });
+    let normalized = if chosen.starts_with("en") { "en" } else { "zh" };
+    shell.voice.start(&app, &shell.voice_launch(), normalized)
+}
+
+#[tauri::command]
+fn voice_stop(shell: State<'_, Arc<Shell>>) -> Result<(), String> {
+    shell.voice.stop_listening()
 }
 
 #[tauri::command]
@@ -1799,6 +2016,7 @@ fn main() {
             open_with_apps, open_with_app, choose_open_with_app, pick_scope_folder, pick_near_file, copy_text,
             tray_menu_state, tray_menu_height, hide_tray_menu, tray_action, download_model,
             set_model_source, model_download_links, import_model_files,
+            asr_status, download_asr_models, set_audio_transcription, set_voice_language, voice_start, voice_stop,
             license_status, license_activate, license_validate, license_deactivate,
             license_deactivate_all, open_license, open_purchase_page,
             check_website_update, open_update_download
@@ -1929,6 +2147,10 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         let app = handle.clone();
         move |event| model_event(&app, event)
     });
+    let asr_download = ModelDownload::new({
+        let app = handle.clone();
+        move |event| asr_model_event(&app, event)
+    });
     // Previews for helper renders are scoped only to index/previews; user files stream via findex-media:// tokens.
     if let Some(previews_dir) = options.index_folder().map(|dir| dir.join("previews")) {
         if previews_dir.is_dir() {
@@ -1949,6 +2171,9 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         index,
         model,
         model_state: Mutex::new(json!({"state": "checking"})),
+        asr_download,
+        asr_state: Mutex::new(json!({"state": "needed", "ready": false})),
+        voice: voice::VoiceService::default(),
         watcher: Mutex::new(None),
         code_watcher: Mutex::new(None),
         status: Mutex::new(Status::default()),
@@ -2203,6 +2428,8 @@ fn delete_code_index(shell: &Arc<Shell>) {
 
 fn stop_helpers(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>();
+    shell.voice.shutdown();
+    shell.asr_download.stop();
     shell.model.stop();
     shell.index.stop();
     shell.search.stop();
@@ -2825,6 +3052,8 @@ fn settings_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Value {
         "appearance": settings.appearance,
         "modelSource": settings.model_source,
         "modelMirrorUrl": settings.model_mirror_url,
+        "audioTranscription": settings.audio_transcription,
+        "voiceLanguage": if !settings.voice_language.is_empty() { settings.voice_language } else if settings.language == "zh-Hans" { "zh".to_string() } else { "en".to_string() },
         "canChooseTrayClick": cfg!(any(windows, target_os = "macos")),
         "trayClick": if settings.tray_click == "panel" { "panel" } else { "window" },
         "canCenter": shell.wayland,

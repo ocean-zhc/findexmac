@@ -45,6 +45,7 @@ if [[ "$(xcode-select -p)" == */CommandLineTools && -z "${DEVELOPER_DIR:-}" ]]; 
 fi
 
 scripts/build-llama.sh
+scripts/build-tinyasr.sh
 swift build "${SWIFT_BUILD_ARGS[@]}" --product findex-engine
 BIN_DIR="$(swift build "${SWIFT_BUILD_ARGS[@]}" --show-bin-path)"
 ENGINE_BIN="$BIN_DIR/findex-engine"
@@ -100,6 +101,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <string>NSApplication</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Findex uses the microphone for offline voice search powered by TinyASR. Audio stays on this Mac.</string>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
 </dict>

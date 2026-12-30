@@ -38,6 +38,8 @@
 	<string>Findex indexes the folders you choose so you can search them by describing what's inside. Everything stays on this Mac.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Findex uses the microphone for offline voice search powered by TinyASR. Audio stays on this Mac.</string>
 	<key>NSRemovableVolumesUsageDescription</key>
 	<string>Findex indexes the folders you choose so you can search them by describing what's inside. Everything stays on this Mac.</string>
 	<key>FindexUpdatesEnabled</key>

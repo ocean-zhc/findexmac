@@ -8,6 +8,7 @@ import {
   FolderOpen,
   FolderPlus,
   KeyRound,
+  Mic,
   Minus,
   Pause,
   Play,
@@ -41,6 +42,7 @@ import {
 import type {
   AppearanceStyle,
   AppRuntimeState,
+  AsrStatusInfo,
   Language,
   LicenseStatus,
   ModelSource,
@@ -48,6 +50,7 @@ import type {
   RootSummary,
   SettingsInfo,
   ThemeMode,
+  VoiceLanguage,
   WebsiteUpdateStatus,
 } from '@/lib/types'
 
@@ -160,6 +163,14 @@ export function SettingsView({
   const [modelSource, setModelSource] = useState<ModelSource>('auto')
   const [customMirrorDraft, setCustomMirrorDraft] = useState('')
   const [importingModel, setImportingModel] = useState(false)
+  const [asrInfo, setAsrInfo] = useState<AsrStatusInfo>({
+    state: 'needed',
+    ready: false,
+    bytes: 0,
+    total: 76_464_220,
+    audioTranscription: false,
+    voiceLanguage: language === 'zh-Hans' ? 'zh' : 'en',
+  })
   const [aboutExpanded, setAboutExpanded] = useState(false)
   const [advancedExpanded, setAdvancedExpanded] = useState(false)
   const [recordingHotkey, setRecordingHotkey] = useState(false)
@@ -180,6 +191,69 @@ export function SettingsView({
       .catch(() => {})
     return () => {
       active = false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!mac) return
+    let active = true
+    appApi
+      .asrStatus()
+      .then((res) => {
+        if (active) setAsrInfo(res)
+      })
+      .catch(() => {})
+    let unlisten: (() => void) | null = null
+    appApi
+      .onAsrModelState((payload) => {
+        if (!active) return
+        setAsrInfo((prev) => ({
+          ...prev,
+          ...payload,
+          ready: payload.ready ?? (payload.state === 'ready' ? true : prev.ready),
+        }))
+      })
+      .then((fn) => {
+        if (active) unlisten = fn
+        else fn()
+      })
+    return () => {
+      active = false
+      if (unlisten) unlisten()
+    }
+  }, [mac])
+
+  const handleToggleAudioTranscription = useCallback(
+    async (enabled: boolean) => {
+      setAsrInfo((prev) => ({ ...prev, audioTranscription: enabled }))
+      try {
+        await appApi.setAudioTranscription(enabled)
+        if (enabled && !asrInfo.ready) {
+          toast.info(t('Downloading TinyASR speech models (~76 MB)…'))
+        }
+      } catch (err) {
+        setAsrInfo((prev) => ({ ...prev, audioTranscription: !enabled }))
+        toast.error(String(err))
+      }
+    },
+    [asrInfo.ready, t],
+  )
+
+  const handleVoiceLangChange = useCallback(async (next: VoiceLanguage) => {
+    setAsrInfo((prev) => ({ ...prev, voiceLanguage: next }))
+    try {
+      await appApi.setVoiceLanguage(next)
+    } catch (err) {
+      toast.error(String(err))
+    }
+  }, [])
+
+  const handleDownloadAsr = useCallback(async () => {
+    setAsrInfo((prev) => ({ ...prev, state: 'checking' }))
+    try {
+      await appApi.downloadAsrModels()
+    } catch (err) {
+      toast.error(String(err))
     }
   }, [])
 
@@ -1543,6 +1617,82 @@ export function SettingsView({
                   </div>
                 )}
               </GlassCard>
+
+              {mac && (
+                <GlassCard
+                  material={cardLook.material}
+                  tint={cardLook.tint}
+                  blur={cardLook.blur}
+                  optics={cardLook.optics}
+                  className={`glass-fallback-surface space-y-3 rounded-2xl p-4 text-xs ${SETTINGS_CARD_SHADOW} ${cardLook.className}`}
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 text-sm font-semibold">
+                      <Mic className="size-4" />
+                      <span>{t('Speech Recognition (TinyASR)')}</span>
+                    </div>
+                    <span className="font-medium tabular-nums opacity-80">
+                      {asrInfo.ready
+                        ? t('Ready')
+                        : asrInfo.state === 'downloading'
+                          ? t(
+                              'Downloading speech model · %lld%%',
+                              asrInfo.total
+                                ? Math.max(0, Math.min(100, Math.floor((100 * (asrInfo.bytes ?? 0)) / asrInfo.total)))
+                                : 0,
+                            )
+                          : asrInfo.state === 'checking'
+                            ? t('Loading…')
+                            : asrInfo.state === 'failed'
+                              ? t('Download failed')
+                              : t('Not downloaded yet')}
+                    </span>
+                  </div>
+                  <p className="leading-relaxed opacity-70">
+                    {t('Offline speech recognition powered by Telegram TinyASR (Apache-2.0, ~76 MB). Downloaded on demand using the configured mirror.')}
+                  </p>
+                  <div className="flex items-center justify-between gap-3 border-t border-current/10 pt-3">
+                    <div className="space-y-0.5">
+                      <div className="font-medium">{t('Transcribe audio and video')}</div>
+                      <div className="opacity-65">{t('Indexes spoken words with timestamps for exact keyword search.')}</div>
+                    </div>
+                    <Switch
+                      checked={Boolean(asrInfo.audioTranscription)}
+                      onCheckedChange={handleToggleAudioTranscription}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-3 border-t border-current/10 pt-3">
+                    <div className="font-medium">{t('Voice search language')}</div>
+                    <GlassSelect
+                      value={asrInfo.voiceLanguage ?? (language === 'zh-Hans' ? 'zh' : 'en')}
+                      onValueChange={(v) => handleVoiceLangChange(v as VoiceLanguage)}
+                      options={[
+                        { value: 'zh', label: t('Chinese (Mandarin)') },
+                        { value: 'en', label: t('English') },
+                      ]}
+                    />
+                  </div>
+                  {!asrInfo.ready && (
+                    <div className="flex flex-wrap items-center gap-2 border-t border-current/10 pt-3">
+                      <GlassButton
+                        size="sm"
+                        material={btnLook.material}
+                        tint={btnLook.tint}
+                        className={btnLook.className}
+                        icon={<Download />}
+                        iconPosition="start"
+                        disabled={asrInfo.state === 'downloading' || asrInfo.state === 'checking'}
+                        onClick={handleDownloadAsr}
+                      >
+                        {asrInfo.state === 'failed' ? t('Retry') : t('Download Speech Model (~76 MB)')}
+                      </GlassButton>
+                      {asrInfo.message && (
+                        <span className="text-[11px] text-amber-700 dark:text-amber-300">{asrInfo.message}</span>
+                      )}
+                    </div>
+                  )}
+                </GlassCard>
+              )}
 
               <GlassCard
                 material={cardLook.material}

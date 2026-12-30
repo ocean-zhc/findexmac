@@ -247,6 +247,36 @@ export interface ImportModelResult {
   folder?: string
 }
 
+export type VoiceLanguage = 'zh' | 'en'
+
+export interface AsrStatusInfo {
+  state: 'needed' | 'checking' | 'downloading' | 'ready' | 'failed' | string
+  ready: boolean
+  bytes?: number
+  total?: number
+  folder?: string
+  missing?: string[]
+  message?: string
+  source?: string
+  switching?: boolean
+  audioTranscription?: boolean
+  voiceLanguage?: VoiceLanguage
+}
+
+export interface VoiceEvent {
+  event: 'ready' | 'state' | 'transcript' | 'level' | 'error' | 'exit' | string
+  state?: 'listening' | 'stopped' | string
+  lang?: VoiceLanguage
+  text?: string
+  committed?: string
+  partial?: string
+  final?: boolean
+  eou?: boolean
+  rms?: number
+  code?: string
+  message?: string
+}
+
 export interface AppRuntimeState {
   line?: string
   progress?: number | null
@@ -310,6 +340,8 @@ export interface SettingsInfo {
   appearance?: AppearanceStyle
   modelSource?: ModelSource
   modelMirrorUrl?: string
+  audioTranscription?: boolean
+  voiceLanguage?: VoiceLanguage
   hotkey: string
   shortcut: ShortcutConfigInfo
   canOpenAtLogin?: boolean

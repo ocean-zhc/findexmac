@@ -89,6 +89,10 @@ final class IndexService: @unchecked Sendable {
             }
             let again = try main.store.readAgainOnce()   // what older indexes couldn't read: picture/scan text, SVGs
             if again > 0 { emit(["event": "rescan", "files": again]) }
+            if main.indexer.makeTranscriber != nil {
+                let requeued = try main.store.requeueUntranscribedMedia()
+                if requeued > 0 { emit(["event": "rescan", "files": requeued, "reason": "transcribe_audio"]) }
+            }
             for part in parts {
                 try part.indexer.checkModel()   // a new model: everything is queued again
                 if let keepOnly = part.keepOnly {

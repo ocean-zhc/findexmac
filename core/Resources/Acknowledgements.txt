@@ -135,6 +135,19 @@ public domain (The Unlicense, http://unlicense.org).
 SHA-256 by Igor Pavlov: public domain.
 
 ================================================================================
+Telegram TinyASR (https://github.com/dkaraush/tinyasr,
+https://huggingface.co/TelegramMessenger/TinyASR), on-device speech recognition
+linked into Findex's helper on macOS (models downloaded on demand)
+================================================================================
+
+Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+
+Copyright (c) Telegram / TinyASR contributors
+
+Silero VAD (https://github.com/snakers4/silero-vad), downloaded on demand
+alongside TinyASR: MIT License.
+
+================================================================================
 Sparkle (https://sparkle-project.org), optional updater framework in native Swift builds:
 its license, with those of the code it includes, as Sparkle ships them
 ================================================================================

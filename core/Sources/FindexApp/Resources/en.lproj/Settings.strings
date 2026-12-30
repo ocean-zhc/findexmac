@@ -252,3 +252,17 @@
 "Custom mirror placeholder" = "https://hf-mirror.com or custom directory URL";
 "Apply" = "Apply";
 "Enter a valid custom mirror URL" = "Enter a valid custom mirror URL (http:// or https://)";
+"Speech Recognition (TinyASR)" = "Speech Recognition (TinyASR)";
+"Transcribe audio and video" = "Transcribe audio and video";
+"Indexes spoken words with timestamps for exact keyword search." = "Indexes spoken words with timestamps for exact keyword search.";
+"Voice search language" = "Voice search language";
+"Chinese (Mandarin)" = "Chinese (Mandarin)";
+"Downloading speech model · %lld%%" = "Downloading speech model · %lld%%";
+"Download failed" = "Download failed";
+"Switch voice recognition language" = "Switch voice recognition language";
+"Voice search" = "Voice search";
+"Stop voice search" = "Stop voice search";
+"Voice search (TinyASR offline)" = "Voice search (TinyASR offline)";
+"Microphone access denied. Enable it in System Settings → Privacy & Security → Microphone." = "Microphone access denied. Enable it in System Settings → Privacy & Security → Microphone.";
+"Voice input failed" = "Voice input failed";
+"Matches what's said at %@" = "Matches what's said at %@";

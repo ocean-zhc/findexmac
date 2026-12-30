@@ -19,7 +19,7 @@ extension ResultRow {
 
     /// Seconds into a recording where the match starts.
     var moment: Double? {
-        guard kind == .video || kind == .audio, segment == .frame || segment == .audio else { return nil }
+        guard kind == .video || kind == .audio, segment == .frame || segment == .audio || segment == .transcript else { return nil }
         return loc
     }
 

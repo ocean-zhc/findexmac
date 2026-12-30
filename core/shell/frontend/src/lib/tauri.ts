@@ -5,6 +5,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
   DEFAULT_FILTERS,
   type AppearanceStyle,
+  type AsrStatusInfo,
   type CombinedResultDto,
   type DroppedPathInfo,
   type EstimateAnswer,
@@ -24,6 +25,8 @@ import {
   type TextPreview,
   type ThemeMode,
   type TrayMenuState,
+  type VoiceEvent,
+  type VoiceLanguage,
   type WebsiteUpdateStatus,
   type WindowInfo,
 } from './types'
@@ -725,6 +728,39 @@ export const appApi = {
     if (!isTauriRuntime()) return Promise.resolve()
     return call('download_model')
   },
+  asrStatus(): Promise<AsrStatusInfo> {
+    if (!isTauriRuntime()) {
+      return Promise.resolve({
+        state: 'needed',
+        ready: false,
+        bytes: 0,
+        total: 76_464_220,
+        audioTranscription: false,
+        voiceLanguage: 'zh',
+      })
+    }
+    return call('asr_status')
+  },
+  downloadAsrModels(): Promise<void> {
+    if (!isTauriRuntime()) return Promise.resolve()
+    return call('download_asr_models')
+  },
+  setAudioTranscription(enabled: boolean): Promise<void> {
+    if (!isTauriRuntime()) return Promise.resolve()
+    return call('set_audio_transcription', { enabled })
+  },
+  setVoiceLanguage(lang: VoiceLanguage): Promise<void> {
+    if (!isTauriRuntime()) return Promise.resolve()
+    return call('set_voice_language', { lang })
+  },
+  voiceStart(lang?: VoiceLanguage): Promise<void> {
+    if (!isTauriRuntime()) return Promise.resolve()
+    return call('voice_start', { lang: lang ?? null })
+  },
+  voiceStop(): Promise<void> {
+    if (!isTauriRuntime()) return Promise.resolve()
+    return call('voice_stop')
+  },
   setModelSource(source: string, customUrl?: string): Promise<void> {
     if (!isTauriRuntime()) return Promise.resolve()
     return call('set_model_source', { source, customUrl: customUrl ?? null })
@@ -935,6 +971,14 @@ export const appApi = {
   onModel(cb: (payload: Record<string, unknown>) => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return listen<Record<string, unknown>>('model', (e) => cb(e.payload))
+  },
+  onAsrModelState(cb: (payload: Partial<AsrStatusInfo>) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return Promise.resolve(() => {})
+    return listen<Partial<AsrStatusInfo>>('asr-model-state', (e) => cb(e.payload))
+  },
+  onVoiceEvent(cb: (payload: VoiceEvent) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return Promise.resolve(() => {})
+    return listen<VoiceEvent>('voice-event', (e) => cb(e.payload))
   },
   onPanelShown(cb: () => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return Promise.resolve(() => {})

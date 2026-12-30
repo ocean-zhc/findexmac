@@ -46,6 +46,10 @@ nonisolated struct AppSettings: Sendable {
     var modelSource: ModelDownloadSource
     /// Custom mirror base URL or directory prefix when `modelSource == .custom`.
     var modelMirrorURL: String
+    /// Transcribe audio files and video soundtracks offline with TinyASR (on-demand models).
+    var audioTranscription: Bool
+    /// Spoken language for microphone voice search ("zh" or "en").
+    var voiceLanguage: String
 
     static let supportDirectory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Findex")
@@ -90,7 +94,9 @@ nonisolated struct AppSettings: Sendable {
             codeQuietSeconds: defaults.object(forKey: "codeQuietSeconds") == nil
                 ? 60 : max(1, defaults.double(forKey: "codeQuietSeconds")),
             modelSource: defaults.string(forKey: "modelSource").flatMap(ModelDownloadSource.init(rawValue:)) ?? .auto,
-            modelMirrorURL: defaults.string(forKey: "modelMirrorURL")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+            modelMirrorURL: defaults.string(forKey: "modelMirrorURL")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            audioTranscription: defaults.bool(forKey: "audioTranscription"),
+            voiceLanguage: defaults.string(forKey: "voiceLanguage") ?? (Localization.shared.language == .simplifiedChinese ? "zh" : "en"))
     }
 
     /// A list of folders: a plist array, or paths joined with ":" (the form launch arguments use).
@@ -149,6 +155,14 @@ nonisolated struct AppSettings: Sendable {
     static func save(modelSource: ModelDownloadSource, mirrorURL: String) {
         defaults.set(modelSource.rawValue, forKey: "modelSource")
         defaults.set(mirrorURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "modelMirrorURL")
+    }
+
+    static func save(audioTranscription: Bool) {
+        defaults.set(audioTranscription, forKey: "audioTranscription")
+    }
+
+    static func save(voiceLanguage: String) {
+        defaults.set(voiceLanguage == "en" ? "en" : "zh", forKey: "voiceLanguage")
     }
 
     /// Expands "~" and resolves symlinks, so crawled paths match the paths FSEvents reports.

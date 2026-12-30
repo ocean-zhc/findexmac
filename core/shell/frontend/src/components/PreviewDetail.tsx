@@ -86,6 +86,24 @@ function formatMediaSeconds(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
+function renderHighlightedExcerpt(excerpt: string) {
+  const parts = excerpt.split(/(«[^»]+»)/g)
+  return parts.map((part, idx) => {
+    if (part.startsWith('«') && part.endsWith('»') && part.length >= 2) {
+      return (
+        <mark
+          key={idx}
+          className="rounded px-0.5 text-inherit"
+          style={{ backgroundColor: 'var(--findex-mark-bg)' }}
+        >
+          {part.slice(1, -1)}
+        </mark>
+      )
+    }
+    return <span key={idx}>{part}</span>
+  })
+}
+
 export function PreviewDetail({
   result,
   variant = 'pane',
@@ -252,6 +270,14 @@ export function PreviewDetail({
               }}
               className="max-h-[300px] w-full rounded-xl bg-black"
             />
+            {result.semantic?.excerpt && (
+              <div className="rounded-xl bg-current/[0.05] px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap opacity-90">
+                <div className="mb-1 text-[10px] font-semibold tracking-wide uppercase opacity-55">
+                  {t('Transcript')}
+                </div>
+                <p>{renderHighlightedExcerpt(result.semantic.excerpt)}</p>
+              </div>
+            )}
           </div>
         ) : isAudio ? (
           <div className="flex flex-col items-center gap-3 py-6">
@@ -291,6 +317,14 @@ export function PreviewDetail({
               }}
               className="w-full"
             />
+            {result.semantic?.excerpt && (
+              <div className="w-full rounded-xl bg-current/[0.05] px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap opacity-90">
+                <div className="mb-1 text-[10px] font-semibold tracking-wide uppercase opacity-55">
+                  {t('Transcript')}
+                </div>
+                <p>{renderHighlightedExcerpt(result.semantic.excerpt)}</p>
+              </div>
+            )}
           </div>
         ) : isPdf && !result.file?.matches.length ? (
           <div className="flex flex-col items-center gap-3">

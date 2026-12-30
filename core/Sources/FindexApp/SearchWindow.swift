@@ -134,6 +134,7 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        app.voice.stopListening()
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().dataSource === window {
             QLPreviewPanel.shared().orderOut(nil)
         }
@@ -349,6 +350,9 @@ struct SearchWindowView: View {
                         Button { controller.query = "" } label: {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
                         }.buttonStyle(.plain).help(L("Clear"))
+                    }
+                    VoiceSearchControls(voice: app.voice) { text, _ in
+                        controller.query = text
                     }
                 }
                 .padding(.horizontal, 12).frame(height: 38)

@@ -668,6 +668,51 @@ private struct StorageSettings: View {
                     }
                 }
             }
+            Section(L("Speech Recognition (TinyASR)")) {
+                LabeledContent(L("Status")) {
+                    HStack(spacing: 8) {
+                        if state.app.voice.asrDownloading || state.app.voice.asrVerifying {
+                            ProgressView(value: state.app.voice.asrProgress)
+                                .controlSize(.small)
+                                .frame(width: 90)
+                        }
+                        Text(state.app.voice.statusText)
+                            .foregroundStyle(.secondary)
+                        if !state.app.voice.asrReady && !state.app.voice.asrDownloading && !state.app.voice.asrVerifying {
+                            Button(L("Download")) {
+                                state.app.voice.downloadModels()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+                Toggle(isOn: Binding(
+                    get: { state.model.settings.audioTranscription },
+                    set: { state.app.setAudioTranscription($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("Transcribe audio and video"))
+                        Text(L("Indexes spoken words with timestamps for exact keyword search."))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Picker(L("Voice search language"), selection: Binding(
+                    get: { state.app.voice.language },
+                    set: {
+                        state.app.voice.setLanguage($0)
+                        state.model.settings.voiceLanguage = $0
+                    }
+                )) {
+                    Text(L("Chinese (Mandarin)")).tag("zh")
+                    Text(L("English")).tag("en")
+                }
+                if let voiceError = state.app.voice.voiceError {
+                    Text(voiceError)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                }
+            }
             Section(L("Index")) {
                 LabeledContent(L("Size on disk"), value: bytes(state.indexSize))
                 if state.model.hasCode {

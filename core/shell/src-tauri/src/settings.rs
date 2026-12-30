@@ -63,6 +63,12 @@ pub struct Settings {
     /// Custom mirror base URL or directory URL used when `model_source == "custom"`.
     #[serde(default)]
     pub model_mirror_url: String,
+    /// Transcribe audio files and video soundtracks offline with TinyASR (on-demand models).
+    #[serde(default)]
+    pub audio_transcription: bool,
+    /// Default spoken language for microphone voice search ("zh" or "en").
+    #[serde(default)]
+    pub voice_language: String,
 }
 
 fn default_language() -> String {
@@ -108,6 +114,8 @@ impl Default for Settings {
             recent_searches: Vec::new(),
             model_source: default_model_source(),
             model_mirror_url: String::new(),
+            audio_transcription: false,
+            voice_language: String::new(),
         }
     }
 }
@@ -159,6 +167,12 @@ impl Settings {
                     loaded.model_source = default_model_source();
                 }
                 loaded.model_mirror_url = loaded.model_mirror_url.trim().to_string();
+                if !loaded.voice_language.is_empty()
+                    && loaded.voice_language != "zh"
+                    && loaded.voice_language != "en"
+                {
+                    loaded.voice_language.clear();
+                }
                 loaded
             }
             Err(_) => {

@@ -136,6 +136,7 @@ public final class Searcher {
         // Words: FTS5 with Porter stemming over file names, folder names, OCR, page and document text. A name from code
         // ("quantize_row_q8_0_ref") is matched as one phrase, as it's written.
         let terms = Self.terms(text)
+        let highlightTerms = Self.rawTerms(text)
         let contentFilter = contentOnly ? " AND s.kind != 'name'" : ""
         let identifier = isCode ? CodeLookup.identifier(text) : nil
         var words: [(file: Int64, segment: Int64, snippet: String?)] = []
@@ -147,7 +148,7 @@ public final class Searcher {
         // as typed stays whole, so "cat" doesn't bring in "category"; so does a word of two letters, the start of too
         // many words to stand for one.
         if identifier == nil {
-            for index in terms.indices where terms[index].count >= 3 && !patterns[index].hasSuffix("*") {
+            for index in terms.indices where !SearchText.containsCJK(terms[index]) && terms[index].count >= 3 && !patterns[index].hasSuffix("*") {
                 if try !isIndexed(patterns[index], contentOnly: contentOnly) { patterns[index] += "*" }
             }
         }
@@ -160,8 +161,8 @@ public final class Searcher {
                 """, [.text(patterns.joined(separator: " OR "))]) { row in
                 let file = row.int(0)
                 guard words.count < 100, allowed(file), seen.insert(file).inserted else { return }
-                // Text that normalizing changed is quoted as it's written (with its hamza, harakat, joiners).
-                let snippet = row.text(3).flatMap { SearchText.snippet($0, terms: terms) } ?? row.text(2)
+                // Text that normalizing changed is quoted as it's written (with its hamza, harakat, joiners, original CJK).
+                let snippet = row.text(3).flatMap { SearchText.snippet($0, terms: highlightTerms) } ?? row.text(2)
                 words.append((file, row.int(1), snippet))
             }
             if !words.isEmpty {
@@ -383,22 +384,32 @@ public final class Searcher {
         "صورة", "صور", "لقطة", "شاشة", "فيديو", "ملف", "مستند",
     ]
 
-    /// The content words of a query, normalized as keyword search keeps its text (`SearchText`). Kind words
-    /// ("screenshot", "video") and stopwords are dropped: they describe what to look for, not what's in it. Words of
-    /// two letters or more count; a Bengali letter with its vowel sign ("মা") is two.
-    public static func terms(_ text: String) -> [String] {
+    /// Unsplit content words of a query (used for highlighting original text without fragmenting CJK phrases).
+    public static func rawTerms(_ text: String) -> [String] {
         var seen = Set<String>()
         return SearchText.normalized(text).lowercased()
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { $0.unicodeScalars.count >= 2 && !stopwords.contains($0) && seen.insert($0).inserted }
     }
 
+    /// The content words of a query, normalized as keyword search keeps its text (`SearchText`), with CJK runs expanded to bigrams.
+    public static func terms(_ text: String) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for token in rawTerms(text) {
+            for piece in SearchText.cjkSearchTerms(for: token) {
+                if seen.insert(piece).inserted { out.append(piece) }
+            }
+        }
+        return out
+    }
+
     /// FTS5 patterns for the query's words: quoted, and as prefixes for the last word while it's being typed and for
-    /// words of languages that attach endings (`SearchText.inflects`). `search` makes a word that's in no file a
-    /// prefix too.
+    /// words of languages that attach endings (`SearchText.inflects`). CJK bigrams stay exact (no `*`).
     static func patterns(_ terms: [String], prefixLast: Bool) -> [String] {
         terms.enumerated().map { index, term in
-            let prefix = (prefixLast && index == terms.count - 1) || SearchText.inflects(term)
+            let isCJK = SearchText.containsCJK(term)
+            let prefix = !isCJK && ((prefixLast && index == terms.count - 1) || SearchText.inflects(term))
             return "\"\(term)\"" + (prefix ? "*" : "")
         }
     }

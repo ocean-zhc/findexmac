@@ -13,6 +13,7 @@ final class AppController {
     let engine: Engine
     let searchSession: SearchSession
     let download: ModelDownload
+    let voice: VoiceController
     let hotkeys = HotkeyCenter()
     let updates: Updates
     private let power: PowerPolicy
@@ -33,6 +34,14 @@ final class AppController {
             customMirror: settings.modelMirrorURL
         )
         let model = AppModel(settings: settings, download: download)
+        let voice = VoiceController(
+            modelsDirectory: settings.modelsDirectory,
+            language: settings.voiceLanguage,
+            modelSourceProvider: { [weak model] in
+                guard let model else { return (.auto, "") }
+                return (model.settings.modelSource, model.settings.modelMirrorURL)
+            }
+        )
         var engineRef: Engine?
         let power = PowerPolicy(indexOnBattery: settings.indexOnBattery) { blocker in
             engineRef?.setBackfillBlocker(blocker)
@@ -53,6 +62,7 @@ final class AppController {
         engineRef = engine
         Estimates.indexDirectory = settings.indexDirectory
         self.download = download
+        self.voice = voice
         self.model = model
         self.power = power
         self.schedule = schedule
@@ -93,6 +103,10 @@ final class AppController {
         PreviewPlayback.shared.onPlay = { [weak self] in self?.searchSession.recordRecentSearch() }
         CodeEditor.current = CodeEditor.chosen(model.settings.codeEditor)
         download.onReady = { [weak self] in self?.engine.modelArrived() }
+        voice.onModelsReady = { [weak self] in
+            guard let self, self.model.settings.audioTranscription else { return }
+            self.engine.setAudioTranscription(true)
+        }
         engine.start()
         let settings = model.settings
         if !settings.onboarded, settings.roots.isEmpty {
@@ -203,6 +217,21 @@ final class AppController {
         AppSettings.save(indexOnBattery: on)
         model.settings.indexOnBattery = on
         power.setIndexOnBattery(on)
+    }
+
+    func setAudioTranscription(_ enabled: Bool) {
+        AppSettings.save(audioTranscription: enabled)
+        model.settings.audioTranscription = enabled
+        if enabled {
+            voice.refreshStatus()
+            if voice.asrReady {
+                engine.setAudioTranscription(true)
+            } else {
+                voice.downloadModels()
+            }
+        } else {
+            engine.setAudioTranscription(false)
+        }
     }
 
     /// "Index only at set hours": on or off, and the hours (kept while it's off).

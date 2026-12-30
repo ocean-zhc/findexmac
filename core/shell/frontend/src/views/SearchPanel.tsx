@@ -5,6 +5,7 @@ import { PreviewDetail } from '@/components/PreviewDetail'
 import { QuickPreviewDialog } from '@/components/QuickPreviewDialog'
 import { ResultContextMenu, type ContextMenuState } from '@/components/ResultContextMenu'
 import { ResultRow } from '@/components/ResultRow'
+import { VoiceInputButton } from '@/components/VoiceInputButton'
 import { GlassCard } from '@/components/liquid-glass/glass-card'
 import { GlassInput } from '@/components/liquid-glass/glass-input'
 import { toast } from '@/components/liquid-glass/glass-toast'
@@ -511,6 +512,11 @@ export function SearchPanel({
             }
           />
         </div>
+        <VoiceInputButton
+          onTranscript={(text) => {
+            commitQuery(text).catch(() => {})
+          }}
+        />
         <button
           type="button"
           title={showPanelPreview ? t('Hide Preview') : t('Show Preview')}

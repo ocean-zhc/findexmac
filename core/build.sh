@@ -32,6 +32,8 @@ fi
 INDEXER_BIN="$(scripts/build-indexer.sh)"
 # llama.cpp, the embedding runtime, linked into the helper (only rebuilt when its tag or patch changes).
 scripts/build-llama.sh
+# Telegram TinyASR (Apache-2.0), the on-device speech recognition runtime, linked into the helper.
+scripts/build-tinyasr.sh
 
 # Build both executables: the app and the `findex-engine` semantic helper.
 swift build "${SWIFT_BUILD_ARGS[@]}" --product FindexApp

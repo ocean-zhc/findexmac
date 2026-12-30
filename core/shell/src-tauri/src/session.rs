@@ -1952,7 +1952,7 @@ fn format_place(segment: &str, loc: Option<f64>, loc_end: Option<f64>, kind: &st
     match segment {
         "page" | "page_image" => Some(format!("p. {}", val.trunc() as i64)),
         "frame" => Some(format_clock(val)),
-        "audio" => Some(if kind == "video" {
+        "audio" | "transcript" => Some(if kind == "video" {
             format!("♪ {}", format_clock(val))
         } else {
             format_clock(val)

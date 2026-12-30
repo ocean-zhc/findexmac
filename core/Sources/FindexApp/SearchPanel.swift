@@ -72,6 +72,7 @@ final class SearchPanelController {
     var isVisible: Bool { window?.isVisible == true && !fading }
     var windowNumber: Int { window?.windowNumber ?? 0 }
     var isPreviewing: Bool { QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible }
+    var voice: VoiceController { app.voice }
     var rowIDs: [String] { results.map(\.id) }
     var rows: [CombinedSearchResult] { results }
     var selectedRow: CombinedSearchResult? { session.selectedResult }
@@ -131,6 +132,7 @@ final class SearchPanelController {
     }
 
     func hide() {
+        app.voice.stopListening()
         active = false
         observationGeneration += 1
         session.deactivate(.panel)

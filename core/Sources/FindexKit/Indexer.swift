@@ -38,6 +38,11 @@ public final class Indexer {
     let options: IndexOptions
     private let makeEmbedder: () throws -> any Embedder
     private var worker: (any Embedder)?
+    /// Optional speech transcriber factory (TinyASR on macOS) used when `options.transcribeAudio` is enabled.
+    public var makeTranscriber: (() throws -> (any SpeechTranscriber)?)?
+    private let transcriberLock = NSLock()
+    private var transcriberInstance: (any SpeechTranscriber)?
+    private var transcriberAttempted = false
     private let scratch: URL
 
     /// When set, an index built with another model or other settings is emptied and embedded again (the app: a new
@@ -73,6 +78,21 @@ public final class Indexer {
     public func closeWorker() {
         worker?.close()
         worker = nil
+        transcriberLock.withLock {
+            transcriberInstance?.close()
+            transcriberInstance = nil
+            transcriberAttempted = false
+        }
+    }
+
+    private func activeTranscriber() -> (any SpeechTranscriber)? {
+        guard options.transcribeAudio, let factory = makeTranscriber else { return nil }
+        return transcriberLock.withLock {
+            if transcriberAttempted { return transcriberInstance }
+            transcriberAttempted = true
+            transcriberInstance = try? factory()
+            return transcriberInstance
+        }
     }
 
     /// Stops the worker and removes the scratch folder, for a process that's about to exit (deinit won't run then).
@@ -258,8 +278,8 @@ public final class Indexer {
             // what a chunk of prose costs (the estimate can't tell them apart from a file's size).
             let worded = chunks.filter(SearchText.hasProse).count
             if worded > 0 { measured.add("docChunk", units: Double(worded), seconds: seconds) }
-        case .audio(_, let duration): measured.add("audioSecond", units: duration, seconds: seconds)
-        case .video(_, _, let duration): measured.add("videoSecond", units: duration, seconds: seconds)
+        case .audio(_, let duration, _): measured.add("audioSecond", units: duration, seconds: seconds)
+        case .video(_, _, let duration, _): measured.add("videoSecond", units: duration, seconds: seconds)
         case .code(let file): measured.add("codeStretch", units: Double(file.pieces.count), seconds: seconds)
         case .nothing: break
         }
@@ -345,8 +365,8 @@ public final class Indexer {
         case pdf(pages: [PDFExtractor.Page], read: Range<Int>, total: Int, title: String?)
         /// `chunks`: the ones in `read` (from 0) of the document's `total` (counted up to `IndexOptions.maxChunks` + 1).
         case doc(chunks: [String], read: Range<Int>, total: Int, characters: Int)
-        case audio(pieces: [MediaPiece], duration: Double)
-        case video(frames: [MediaPiece], sound: [MediaPiece], duration: Double)
+        case audio(pieces: [MediaPiece], duration: Double, transcript: TranscriptResult?)
+        case video(frames: [MediaPiece], sound: [MediaPiece], duration: Double, transcript: TranscriptResult?)
         case code(CodeExtractor.File)
     }
 
@@ -392,13 +412,16 @@ public final class Indexer {
         let pending = PendingBatch()
         jobsPrepared += 1
         let (options, folder) = (options, scratch.appendingPathComponent("batch-\(jobsPrepared)"))
+        let kind = job.files.first?.kind
+        let transcriber = (kind == .audio || kind == .video) ? activeTranscriber() : nil
         preparing.async {
-            pending.fulfill(Self.prepare(job, options: options, into: folder))
+            pending.fulfill(Self.prepare(job, options: options, into: folder, transcriber: transcriber))
         }
         return pending
     }
 
-    static func prepare(_ job: Job, options: IndexOptions, into folder: URL) -> Prepared {
+    static func prepare(_ job: Job, options: IndexOptions, into folder: URL,
+                        transcriber: (any SpeechTranscriber)? = nil) -> Prepared {
         let batch = job.files
         var prepared = Prepared(batch: batch, step: job.step, folder: folder)
         let url = URL(fileURLWithPath: batch[0].path)
@@ -446,20 +469,51 @@ public final class Indexer {
                                         characters: text.count)
             case .audio:
                 let (window, hop) = (options.audioWindow, options.audioHop)
-                let (pieces, duration) = try runBlocking {
-                    try await AudioExtractor.windows(of: url, window: window, hop: hop, to: folder)
+                let title = url.deletingPathExtension().lastPathComponent
+                let streamBox = StreamBox(try? transcriber?.startStream(contextTitle: title))
+                let callback: (@Sendable ([Float]) -> Void)?
+                if streamBox.stream != nil {
+                    callback = { @Sendable samples in streamBox.push(samples) }
+                } else {
+                    callback = nil
                 }
-                prepared.payload = .audio(pieces: pieces, duration: duration)
+                let (pieces, duration) = try runBlocking {
+                    #if canImport(AVFoundation)
+                    try await AudioExtractor.windows(of: url, window: window, hop: hop, to: folder, onPCMFloat: callback)
+                    #else
+                    try await AudioExtractor.windows(of: url, window: window, hop: hop, to: folder)
+                    #endif
+                }
+                let transcript = try? streamBox.stream?.finish()
+                prepared.payload = .audio(pieces: pieces, duration: duration, transcript: transcript)
             case .video:
                 let (interval, window, hop) = (options.frameInterval, options.audioWindow, options.audioHop)
                 let (frames, duration, hasAudio) = try runBlocking {
                     try await VideoExtractor.keyframes(of: url, every: interval, maxPixel: 1024, to: folder)
                 }
-                let sound = hasAudio
-                    ? try runBlocking { try await AudioExtractor.windows(of: url, window: window, hop: hop, to: folder) }
-                        .pieces
-                    : []
-                prepared.payload = .video(frames: frames, sound: sound, duration: duration)
+                var transcript: TranscriptResult?
+                let sound: [MediaPiece]
+                if hasAudio {
+                    let title = url.deletingPathExtension().lastPathComponent
+                    let streamBox = StreamBox(try? transcriber?.startStream(contextTitle: title))
+                    let callback: (@Sendable ([Float]) -> Void)?
+                    if streamBox.stream != nil {
+                        callback = { @Sendable samples in streamBox.push(samples) }
+                    } else {
+                        callback = nil
+                    }
+                    sound = try runBlocking {
+                        #if canImport(AVFoundation)
+                        try await AudioExtractor.windows(of: url, window: window, hop: hop, to: folder, onPCMFloat: callback)
+                        #else
+                        try await AudioExtractor.windows(of: url, window: window, hop: hop, to: folder)
+                        #endif
+                    }.pieces
+                    transcript = try? streamBox.stream?.finish()
+                } else {
+                    sound = []
+                }
+                prepared.payload = .video(frames: frames, sound: sound, duration: duration, transcript: transcript)
             case .code:
                 prepared.payload = .code(try CodeExtractor.read(url, options: options))
             }
@@ -505,10 +559,10 @@ public final class Indexer {
             case .doc(let chunks, let read, let total, let characters):
                 results[0] = try doc(batch[0], chunks: chunks, read: read, total: total, characters: characters,
                                      later: later)
-            case .audio(let pieces, let duration):
-                results[0] = try audio(batch[0], pieces: pieces, duration: duration)
-            case .video(let frames, let sound, let duration):
-                results[0] = try video(batch[0], frames: frames, sound: sound, duration: duration)
+            case .audio(let pieces, let duration, let transcript):
+                results[0] = try audio(batch[0], pieces: pieces, duration: duration, transcript: transcript)
+            case .video(let frames, let sound, let duration, let transcript):
+                results[0] = try video(batch[0], frames: frames, sound: sound, duration: duration, transcript: transcript)
             case .code(let code):
                 results[0] = try self.code(batch[0], code)
             }
@@ -687,7 +741,7 @@ public final class Indexer {
                 + (worded.count < code.pieces.count ? ", \(code.pieces.count - worded.count) for keywords only" : ""))
     }
 
-    private func audio(_ file: FileRecord, pieces: [MediaPiece], duration: Double) throws -> (String, String?) {
+    private func audio(_ file: FileRecord, pieces: [MediaPiece], duration: Double, transcript: TranscriptResult?) throws -> (String, String?) {
         guard !pieces.isEmpty else {
             try store.finish(file.id, state: "skipped", detail: "silent or shorter than 2 s")
             return ("skipped", "silent or too short")
@@ -698,12 +752,23 @@ public final class Indexer {
                 try store.addSegment(file: file.id, kind: .audio, modality: .audio, loc: piece.start, locEnd: piece.end,
                                      vector: embedding.vector)
             }
-            try store.finish(file.id, state: "done", info: ["duration": String(format: "%.1f", duration)])
+            var info = ["duration": String(format: "%.1f", duration)]
+            if let transcript {
+                for seg in transcript.segments where !seg.text.isEmpty {
+                    try store.addSegment(file: file.id, kind: .transcript, modality: .none, loc: seg.start, locEnd: seg.end,
+                                         excerpt: excerpt(seg.text), text: seg.text)
+                }
+                info["transcript_chars"] = "\(transcript.totalCharacters)"
+                info["transcript_lang"] = transcript.language
+            }
+            try store.finish(file.id, state: "done", info: info)
         }
-        return ("done", "\(pieces.count) windows, \(Int(duration)) s")
+        let asrNote = transcript.map { ", \($0.segments.count) transcript (\($0.language))" } ?? ""
+        return ("done", "\(pieces.count) windows, \(Int(duration)) s" + asrNote)
     }
 
-    private func video(_ file: FileRecord, frames: [MediaPiece], sound: [MediaPiece], duration: Double) throws
+    private func video(_ file: FileRecord, frames: [MediaPiece], sound: [MediaPiece], duration: Double,
+                       transcript: TranscriptResult?) throws
         -> (String, String?) {
         guard !frames.isEmpty || !sound.isEmpty else {
             try store.finish(file.id, state: "skipped", detail: "no frames or sound")
@@ -721,9 +786,25 @@ public final class Indexer {
                 try store.addSegment(file: file.id, kind: .audio, modality: .audio, loc: piece.start,
                                      locEnd: piece.end, vector: embedding.vector)
             }
-            try store.finish(file.id, state: "done", info: ["duration": String(format: "%.1f", duration),
-                                                            "frames": "\(frames.count)", "sound_windows": "\(sound.count)"])
+            var info = ["duration": String(format: "%.1f", duration),
+                        "frames": "\(frames.count)", "sound_windows": "\(sound.count)"]
+            if let transcript {
+                for seg in transcript.segments where !seg.text.isEmpty {
+                    try store.addSegment(file: file.id, kind: .transcript, modality: .none, loc: seg.start, locEnd: seg.end,
+                                         excerpt: excerpt(seg.text), text: seg.text)
+                }
+                info["transcript_chars"] = "\(transcript.totalCharacters)"
+                info["transcript_lang"] = transcript.language
+            }
+            try store.finish(file.id, state: "done", info: info)
         }
-        return ("done", "\(frames.count) frames, \(sound.count) sound windows, \(Int(duration)) s")
+        let asrNote = transcript.map { ", \($0.segments.count) transcript (\($0.language))" } ?? ""
+        return ("done", "\(frames.count) frames, \(sound.count) sound windows, \(Int(duration)) s" + asrNote)
     }
+}
+
+private final class StreamBox: @unchecked Sendable {
+    let stream: (any TranscriptStream)?
+    init(_ stream: (any TranscriptStream)?) { self.stream = stream }
+    func push(_ samples: [Float]) { stream?.push(samples) }
 }
