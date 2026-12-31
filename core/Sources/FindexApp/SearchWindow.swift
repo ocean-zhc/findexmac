@@ -4,8 +4,29 @@ import Observation
 import Quartz
 import SwiftUI
 
+enum SearchViewMode: String, CaseIterable, Identifiable {
+    case auto, list, grid
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .auto: L("Auto")
+        case .list: L("List")
+        case .grid: L("Grid")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .auto: "rectangle.grid.1x2"
+        case .list: "list.bullet"
+        case .grid: "square.grid.2x2"
+        }
+    }
+}
+
 /// One query and one result list for meaning, names and content, with shared type filters and previews.
-/// Closing the window releases its views; searches continue if the floating panel is still open.
+/// Closing hides the window with `orderOut` so reopening via ⌘O is instantaneous.
 @Observable
 final class SearchWindowController: NSObject, NSWindowDelegate {
     let session: SearchSession
@@ -23,6 +44,8 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
         get { session.selection }
         set { session.selection = newValue }
     }
+    var viewMode: SearchViewMode = .auto
+    var gridColumns = 4
     var showsPreview = true
     var showsFilters = false
     var navigated: Bool { session.navigated }
@@ -34,6 +57,14 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
     init(app: AppController) {
         self.app = app
         session = app.searchSession
+    }
+
+    var effectiveViewMode: SearchViewMode {
+        switch viewMode {
+        case .list: .list
+        case .grid: .grid
+        case .auto: (kindFilter == .screenshots || kindFilter == .images) ? .grid : .list
+        }
     }
 
     var isVisible: Bool { window?.isVisible == true }
@@ -54,6 +85,7 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
 
     func show(query: String? = nil, kind: ResultGroupKind? = nil) {
         let window = self.window ?? makeWindow()
+        Thumbnails.shared.cancelDelayedClear()
         if let query {
             setMode(.automatic)
             kindFilter = kind.map { CombinedResultKind($0) }
@@ -66,6 +98,7 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
 
     func showFiles(query: String? = nil) {
         let window = self.window ?? makeWindow()
+        Thumbnails.shared.cancelDelayedClear()
         if let query { setMode(.automatic); self.query = query }
         session.activate(.window)
         present(window)
@@ -109,7 +142,10 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
         installKeyMonitor()
     }
 
-    func close() { window?.close() }
+    func close() {
+        guard let window else { return }
+        if windowShouldClose(window) { window.close() }
+    }
 
     private func makeWindow() -> QuickLookWindow {
         let window = QuickLookWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 700),
@@ -120,6 +156,8 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.title = "Findex"
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.minSize = NSSize(width: 820, height: 520)
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -131,6 +169,21 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
         if window.frame.origin == .zero { window.center() }
         self.window = window
         return window
+    }
+
+    /// Hide via `orderOut` instead of destroying the window and SwiftUI tree, making ⌘O reopen instant.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        app.voice.stopListening()
+        if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().dataSource === sender {
+            QLPreviewPanel.shared().orderOut(nil)
+        }
+        removeKeyMonitor()
+        session.deactivate(.window)
+        PreviewPlayback.shared.stop()
+        if !session.isActive { Thumbnails.shared.scheduleClear(after: 60) }
+        sender.orderOut(nil)
+        app.windowClosed()
+        return false
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -218,28 +271,47 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
         switch event.keyCode {
         case 125, 126:
             guard modifiers.isEmpty else { return false }
-            move(by: event.keyCode == 125 ? 1 : -1)
+            let useGridStep = kindFilter == .apps || (session.selectedApp == nil && effectiveViewMode == .grid)
+            let step = useGridStep ? max(1, gridColumns) : 1
+            move(by: event.keyCode == 125 ? step : -step)
+        case 123, 124:
+            guard modifiers.isEmpty, (navigated || previewing) else { return false }
+            if session.selectedApp != nil {
+                session.moveApp(by: event.keyCode == 124 ? 1 : -1)
+            } else if effectiveViewMode == .grid {
+                move(by: event.keyCode == 124 ? 1 : -1)
+            } else {
+                return false
+            }
         case 36, 76:
-            guard let row = selectedResult else { return false }
-            if modifiers == .command { reveal(row) }
-            else if modifiers.isEmpty { open(row) }
-            else { return false }
+            if let app = session.selectedApp {
+                if modifiers == .command { session.revealApp(app) }
+                else if modifiers.isEmpty { session.openApp(app) }
+                else { return false }
+            } else if let row = selectedResult {
+                if modifiers == .command { reveal(row) }
+                else if modifiers.isEmpty { open(row) }
+                else { return false }
+            } else {
+                return false
+            }
         case 49 where modifiers.isEmpty && (navigated || previewing) && selectedResult != nil:
             toggleQuickLook()
         case 16 where modifiers == .command:
             toggleQuickLook()
-        case 18...23 where modifiers == .command:
-            let kinds: [CombinedResultKind?] = [nil, .screenshots, .images, .documents, .video, .audio]
-            let index = [18, 19, 20, 21, 23, 22].firstIndex(of: Int(event.keyCode)) ?? 0
+        case 18, 19, 20, 21, 23, 22, 26, 28:
+            guard modifiers == .command else { return false }
+            let kinds: [CombinedResultKind?] = [nil, .apps, .screenshots, .images, .documents, .video, .audio, .code]
+            let index = [18, 19, 20, 21, 23, 22, 26, 28].firstIndex(of: Int(event.keyCode)) ?? 0
             kindFilter = kinds[index]
-        case 26 where modifiers == .command:
-            kindFilter = .code
         case 8 where modifiers == [.command, .option]:
-            guard let row = selectedResult else { return false }
-            copy(row, pathOnly: true)
+            if let app = session.selectedApp { session.copyApp(app, pathOnly: true) }
+            else if let row = selectedResult { copy(row, pathOnly: true) }
+            else { return false }
         case 8 where modifiers == .command && navigated:
-            guard let row = selectedResult else { return false }
-            copy(row)
+            if let app = session.selectedApp { session.copyApp(app) }
+            else if let row = selectedResult { copy(row) }
+            else { return false }
         case 53 where modifiers.isEmpty:
             if previewing { QLPreviewPanel.shared().orderOut(nil) }
             else if !query.isEmpty { query = "" }
@@ -315,17 +387,38 @@ struct SearchWindowView: View {
     let model: AppModel
     let app: AppController
     @State private var fieldFocused = false
+    @State private var glassStyle: GlassStyle
+    @Namespace private var kindTabNamespace
+
+    init(controller: SearchWindowController, search: SearchModel, files: DiskIndexModel, model: AppModel, app: AppController) {
+        self.controller = controller
+        self.search = search
+        self.files = files
+        self.model = model
+        self.app = app
+        _glassStyle = State(initialValue: model.settings.glassStyle)
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            CombinedResultsView(controller: controller, model: model, app: app)
-            Divider()
-            statusBar
+        ZStack {
+            FindexGlassBackdrop(cornerRadius: 0, style: glassStyle)
+                .ignoresSafeArea()
+            if glassStyle == .frosted {
+                Color(nsColor: .windowBackgroundColor).opacity(0.55).ignoresSafeArea()
+            }
+            VStack(spacing: 0) {
+                header
+                Divider().opacity(glassStyle == .frosted ? 1 : 0.4)
+                CombinedResultsView(controller: controller, model: model, app: app)
+                Divider().opacity(glassStyle == .frosted ? 1 : 0.4)
+                statusBar
+            }
         }
         .ignoresSafeArea(.container, edges: .top)
         .frame(minWidth: 820, minHeight: 520)
+        .onReceive(NotificationCenter.default.publisher(for: .appAppearanceChanged)) { _ in
+            glassStyle = model.settings.glassStyle
+        }
         .onChange(of: controller.selection) { _, _ in controller.updateQuickLook() }
         .task(id: controller.results.map(\.id)) {
             // List can report its new rows from an NSTableView delegate callback; select on the next turn.
@@ -351,46 +444,76 @@ struct SearchWindowView: View {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
                         }.buttonStyle(.plain).help(L("Clear"))
                     }
-                    VoiceSearchControls(voice: app.voice) { text, _ in
+                    VoiceSearchControls(voice: app.voice, glassStyle: glassStyle) { text, _ in
                         controller.query = text
                     }
                 }
                 .padding(.horizontal, 12).frame(height: 38)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.06)))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.accentColor.opacity(fieldFocused ? 0.6 : 0), lineWidth: 2))
+                .findexGlass(
+                    shape: RoundedRectangle(cornerRadius: 12, style: .continuous),
+                    tint: fieldFocused ? Color.accentColor.opacity(0.08) : nil,
+                    style: glassStyle
+                )
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(fieldFocused ? 0.55 : 0), lineWidth: 1.5))
                 .animation(.easeOut(duration: 0.15), value: fieldFocused)
-                Button { controller.showsPreview.toggle() } label: {
-                    Image(systemName: "sidebar.right").font(.system(size: 15))
-                        .foregroundStyle(controller.showsPreview ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
-                }.buttonStyle(.plain).help(controller.showsPreview ? L("Hide Preview") : L("Show Preview"))
-                Button { app.showSettings() } label: {
-                    Image(systemName: "gearshape").font(.system(size: 15)).foregroundStyle(.secondary)
-                }.buttonStyle(.plain).help(L("Settings (⌘,)"))
+
+                FindexGlassContainer(spacing: 6) {
+                    HStack(spacing: 6) {
+                        Button { controller.showsPreview.toggle() } label: {
+                            Image(systemName: "sidebar.right").font(.system(size: 13.5))
+                                .foregroundStyle(controller.showsPreview ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                                .frame(width: 28, height: 28)
+                                .findexGlass(
+                                    shape: Circle(),
+                                    interactive: true,
+                                    tint: controller.showsPreview ? Color.accentColor.opacity(0.14) : nil,
+                                    style: glassStyle
+                                )
+                        }.buttonStyle(.plain).help(controller.showsPreview ? L("Hide Preview") : L("Show Preview"))
+                        Button { app.showSettings() } label: {
+                            Image(systemName: "gearshape").font(.system(size: 13.5)).foregroundStyle(.secondary)
+                                .frame(width: 28, height: 28)
+                                .findexGlass(shape: Circle(), interactive: true, style: glassStyle)
+                        }.buttonStyle(.plain).help(L("Settings (⌘,)"))
+                    }
+                }
             }
             .padding(.leading, 78).frame(height: 52)
             HStack(spacing: 10) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) {
-                        kindChip(nil)
-                        ForEach(CombinedResultKind.allCases) { kind in kindChip(kind) }
-                    }.fixedSize()
-                    HStack(spacing: 6) {
-                        kindChip(nil)
-                        ForEach(Array(CombinedResultKind.allCases.prefix(5))) { kind in kindChip(kind) }
-                        extraKindsMenu
-                    }.fixedSize()
+                FindexGlassContainer(spacing: 6) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            kindChip(nil)
+                            ForEach(CombinedResultKind.allCases) { kind in kindChip(kind) }
+                        }.fixedSize()
+                        HStack(spacing: 6) {
+                            kindChip(nil)
+                            ForEach(Array(CombinedResultKind.allCases.prefix(5))) { kind in kindChip(kind) }
+                            extraKindsMenu
+                        }.fixedSize()
+                    }
                 }
+                .animation(.spring(duration: 0.25, bounce: 0.15), value: controller.kindFilter)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if let source = controller.sourceFilter {
                     activeSourceChip(source)
                 }
+                viewModePicker
                 let hasActiveOptions = files.mode != .automatic || files.filters != DiskIndexFilters()
                 Button { controller.showsFilters.toggle() } label: {
                     Label(files.mode == .automatic ? L("Filters") : L("\(files.mode.title) · Filters"),
                           systemImage: hasActiveOptions ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
+                        .font(.system(size: 12, weight: .medium))
+                        .padding(.horizontal, 10).padding(.vertical, 4.5)
+                        .findexGlass(
+                            shape: Capsule(),
+                            interactive: true,
+                            tint: hasActiveOptions ? Color.accentColor.opacity(0.16) : nil,
+                            style: glassStyle
+                        )
                 }
-                .controlSize(.small)
+                .buttonStyle(.plain)
                 .popover(isPresented: $controller.showsFilters) {
                     SearchOptionsView(controller: controller, search: files)
                 }
@@ -399,8 +522,37 @@ struct SearchWindowView: View {
         .padding(.horizontal, 14).padding(.bottom, 10)
     }
 
+    private var viewModePicker: some View {
+        FindexGlassContainer(spacing: 2) {
+            HStack(spacing: 2) {
+                ForEach(SearchViewMode.allCases) { mode in
+                    let selected = controller.viewMode == mode
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) { controller.viewMode = mode }
+                    } label: {
+                        Image(systemName: mode.symbol)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                            .frame(width: 24, height: 22)
+                            .background {
+                                if selected {
+                                    Capsule().fill(Color.accentColor.opacity(0.18))
+                                }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .help(mode.title)
+                    .accessibilityLabel("\(L("View Mode")): \(mode.title)")
+                }
+            }
+            .padding(2)
+            .findexGlass(shape: Capsule(), style: glassStyle)
+        }
+    }
+
     private func kindChip(_ kind: CombinedResultKind?) -> some View {
         let selected = controller.kindFilter == kind
+        let chipID = kind?.rawValue ?? "__all__"
         return Button { controller.kindFilter = selected ? nil : kind } label: {
             HStack(spacing: 5) {
                 if let kind { Image(systemName: kind.symbol).font(.system(size: 10.5)) }
@@ -409,8 +561,18 @@ struct SearchWindowView: View {
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(selected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
             .padding(.horizontal, 10).padding(.vertical, 4)
-            .background(Capsule().fill(selected ? AnyShapeStyle(Color.accentColor)
-                                                : AnyShapeStyle(Color.primary.opacity(0.06))))
+            .background {
+                if selected {
+                    Capsule().fill(Color.accentColor)
+                        .findexGlassID(chipID, in: kindTabNamespace)
+                }
+            }
+            .findexGlass(
+                shape: Capsule(),
+                interactive: true,
+                tint: selected ? Color.accentColor.opacity(0.35) : nil,
+                style: glassStyle
+            )
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)

@@ -30,19 +30,30 @@ public struct SearchHit: Sendable {
 /// gives an honest "nothing found". Words rescue what a vector can't hold exactly: codes, IDs and names.
 public final class Searcher {
     let store: IndexStore
-    private var matrix: VectorStorage?   // rows × 768 float16, row-major
+    private var matrix: VectorStorage?   // base rows × 768 float16, row-major (mmap from vectors.bin or anon)
+    private var deltaHalves: [Float16] = []   // incrementally appended rows × 768 float16
     private var rowFile: [Int64] = []
+    private var rowKind: [FileKind] = []
     private var rowSegment: [Int64] = []
     private var rowModality: [Modality] = []
     /// False for the vectors the later pass adds (`Indexer.finishLongFiles`): scored, but they don't set the scale.
     private var rowSetsScale: [Bool] = []
     private var fileKind: [Int64: FileKind] = [:]
+    private var loadedMaxSegmentID: Int64 = 0
+    private var loadedVecGeneration: Int64 = 0
     public private(set) var vectorSource: String?
     /// False after `releaseVectors()` (or `loadVectors: false`): keyword search still works, and the next search with
     /// a query vector loads them again.
     public private(set) var vectorsLoaded = false
 
     public var vectorCount: Int { rowFile.count }
+
+    /// Sidecar binary cache URL matching the SQLite index file (`index.sqlite.vectors.bin`).
+    var vectorsCacheURL: URL {
+        store.file.appendingPathExtension("vectors.bin")
+    }
+
+    private static let cacheMagic: UInt64 = 0x5645_4343_4143_4831
 
     /// This is the code index's searcher (`IndexStore.codeFile`): names are looked up as names (`CodeLookup`).
     public var isCode: Bool { store.file.lastPathComponent == IndexStore.codeFile }
@@ -54,46 +65,264 @@ public final class Searcher {
         if loadVectors { try reload() } else { try reloadFiles() }
     }
 
-    /// Reads the files and all vectors again (after indexing added some).
+    /// Attempts a fast incremental append of newly indexed vectors (`s.id > loadedMaxSegmentID`).
+    /// Falls back to a full `reload()` only if deletions/requeues bumped `vec_generation` or vectors weren't loaded.
+    public func refreshIncremental() throws {
+        guard vectorsLoaded else {
+            try reloadFiles()
+            return
+        }
+        let gen = (try? store.vectorGeneration()) ?? 0
+        let source = try store.meta("vector_source")
+        guard gen == loadedVecGeneration, source == vectorSource else {
+            try reload()
+            return
+        }
+        // Refresh only newly added files first (or all kinds if empty).
+        var maxID: Int64 = 0
+        try store.db.query("SELECT COALESCE(MAX(id), 0) FROM segments WHERE vec IS NOT NULL") {
+            maxID = $0.int(0)
+        }
+        guard maxID > loadedMaxSegmentID else {
+            try reloadFiles()
+            return
+        }
+        try reloadFiles()
+        let steps = IndexOptions()
+        let rowBytes = Vectors.rowBytes
+        var appended = 0
+        var tmp = [Float16](repeating: 0, count: Vectors.dimension)
+        try store.db.query("""
+            SELECT s.id, s.file, s.modality, s.vec, s.kind, s.loc, f.kind,
+                   CASE WHEN f.kind = 'pdf' AND s.kind != 'chunk' AND s.loc > ? THEN
+                       CAST(json_extract(f.info, '$.pages') AS INTEGER) ELSE 0 END
+            FROM segments s JOIN files f ON f.id = s.file
+            WHERE s.id > ? AND s.vec IS NOT NULL ORDER BY s.id
+            """, [.int(Int64(steps.pdfStep)), .int(loadedMaxSegmentID)]) { row in
+            let ok = tmp.withUnsafeMutableBytes { buf -> Bool in
+                guard let base = buf.baseAddress else { return false }
+                return row.copyBlob(3, to: base, bytes: rowBytes)
+            }
+            guard ok else { return }
+            let segID = row.int(0)
+            let fileID = row.int(1)
+            let kindRaw = row.text(6) ?? ""
+            let fk = FileKind(rawValue: kindRaw) ?? fileKind[fileID] ?? .doc
+            let segKind = row.text(4)
+            let place = row.isNull(5) ? 0 : Int(row.double(5))
+            let later = fk == .pdf
+                ? segKind != SegmentKind.chunk.rawValue && Int(row.int(7)) > steps.bigPDFPages && place > steps.pdfStep
+                : segKind == SegmentKind.chunk.rawValue && place > steps.docStep
+            deltaHalves.append(contentsOf: tmp)
+            rowSegment.append(segID)
+            rowFile.append(fileID)
+            rowKind.append(fk)
+            rowModality.append(Modality(rawValue: row.text(2) ?? "") ?? .none)
+            rowSetsScale.append(!later)
+            loadedMaxSegmentID = max(loadedMaxSegmentID, segID)
+            appended += 1
+        }
+        // Coalesce once delta grows sizable so `vectors.bin` stays warm for the next cold launch.
+        if appended > 0, deltaHalves.count / Vectors.dimension >= 2048 {
+            try saveVectorsCache()
+        }
+    }
+
+    /// Reads the files and all vectors again (using zero-copy `vectors.bin` mmap when up-to-date).
     public func reload() throws {
         releaseVectors()
         try reloadFiles()
+        let gen = (try? store.vectorGeneration()) ?? 0
         var rows = 0
-        try store.db.query("SELECT COUNT(*) FROM segments WHERE vec IS NOT NULL") { rows = Int($0.int(0)) }
+        var maxID: Int64 = 0
+        try store.db.query("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM segments WHERE vec IS NOT NULL") {
+            rows = Int($0.int(0))
+            maxID = $0.int(1)
+        }
+        loadedVecGeneration = gen
+        loadedMaxSegmentID = maxID
+        guard rows > 0 else {
+            vectorsLoaded = true
+            try? FileManager.default.removeItem(at: vectorsCacheURL)
+            return
+        }
+        if loadVectorsCache(expectedRows: rows, expectedMaxID: maxID, expectedGen: gen, expectedSource: vectorSource) {
+            vectorsLoaded = true
+            return
+        }
         guard let matrix = VectorStorage(rows: rows) else {
             vectorsLoaded = true   // nothing to load
             return
         }
-        let rowBytes = Vectors.dimension * MemoryLayout<Float16>.stride
+        let rowBytes = Vectors.rowBytes
         let steps = IndexOptions()
+        var actualMaxID: Int64 = 0
+        rowSegment.reserveCapacity(rows)
+        rowFile.reserveCapacity(rows)
+        rowKind.reserveCapacity(rows)
+        rowModality.reserveCapacity(rows)
+        rowSetsScale.reserveCapacity(rows)
         try store.db.query("""
-            SELECT s.id, s.file, s.modality, s.vec, s.kind, s.loc, f.kind, CAST(json_extract(f.info, '$.pages') AS INTEGER)
+            SELECT s.id, s.file, s.modality, s.vec, s.kind, s.loc, f.kind,
+                   CASE WHEN f.kind = 'pdf' AND s.kind != 'chunk' AND s.loc > ? THEN
+                       CAST(json_extract(f.info, '$.pages') AS INTEGER) ELSE 0 END
             FROM segments s JOIN files f ON f.id = s.file WHERE s.vec IS NOT NULL ORDER BY s.id
-            """) { row in
-            guard rowFile.count < rows,
-                  row.copyBlob(3, to: matrix.halves + rowFile.count * Vectors.dimension, bytes: rowBytes)
+            """, [.int(Int64(steps.pdfStep))]) { row in
+            let idx = rowFile.count
+            guard idx < rows, let dst = matrix.writableRow(idx),
+                  row.copyBlob(3, to: dst, bytes: rowBytes)
             else { return }
-            rowSegment.append(row.int(0))
-            rowFile.append(row.int(1))
+            let segID = row.int(0)
+            let fileID = row.int(1)
+            let fk = FileKind(rawValue: row.text(6) ?? "") ?? fileKind[fileID] ?? .doc
+            rowSegment.append(segID)
+            rowFile.append(fileID)
+            rowKind.append(fk)
             rowModality.append(Modality(rawValue: row.text(2) ?? "") ?? .none)
             // Past the first step of a long PDF (its pages) or document (its chunks).
             let (kind, place) = (row.text(4), row.isNull(5) ? 0 : Int(row.double(5)))
-            let later = row.text(6) == "pdf"
+            let later = fk == .pdf
                 ? kind != SegmentKind.chunk.rawValue && Int(row.int(7)) > steps.bigPDFPages && place > steps.pdfStep
                 : kind == SegmentKind.chunk.rawValue && place > steps.docStep
             rowSetsScale.append(!later)
+            if segID > actualMaxID { actualMaxID = segID }
         }
         self.matrix = matrix
+        loadedMaxSegmentID = actualMaxID
         vectorsLoaded = true
+        try? saveVectorsCache()
+    }
+
+    private func saveVectorsCache() throws {
+        let total = rowFile.count
+        guard total > 0 else { return }
+        let sourceData = Data((vectorSource ?? "").utf8)
+        func align(_ n: Int, to k: Int) -> Int { (n + k - 1) & ~(k - 1) }
+        let headerBytes = 64
+        let sourceEnd = align(headerBytes + sourceData.count, to: 16)
+        let segOff = sourceEnd
+        let fileOff = segOff + total * 8
+        let modOff = fileOff + total * 8
+        let scaleOff = modOff + total
+        let vecOff = align(scaleOff + total, to: 4096)
+
+        let tmp = vectorsCacheURL.appendingPathExtension("tmp-\(ProcessInfo.processInfo.processIdentifier)")
+        FileManager.default.createFile(atPath: tmp.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: tmp)
+        defer { try? handle.close() }
+        var header = Data(count: headerBytes)
+        header.withUnsafeMutableBytes { raw in
+            let p = raw.bindMemory(to: Int64.self)
+            p[0] = Int64(bitPattern: Self.cacheMagic)
+            p[1] = Int64(total)
+            p[2] = loadedMaxSegmentID
+            p[3] = loadedVecGeneration
+            p[4] = Int64(sourceData.count)
+            p[5] = Int64(vecOff)
+        }
+        try handle.write(contentsOf: header)
+        try handle.write(contentsOf: sourceData)
+        if sourceEnd > headerBytes + sourceData.count {
+            try handle.write(contentsOf: Data(count: sourceEnd - headerBytes - sourceData.count))
+        }
+        try rowSegment.withUnsafeBytes { try handle.write(contentsOf: $0) }
+        try rowFile.withUnsafeBytes { try handle.write(contentsOf: $0) }
+        let modBytes: [UInt8] = rowModality.map { m in
+            switch m {
+            case .none: 0
+            case .text: 1
+            case .image: 2
+            case .audio: 3
+            }
+        }
+        try modBytes.withUnsafeBytes { try handle.write(contentsOf: $0) }
+        let scaleBytes: [UInt8] = rowSetsScale.map { $0 ? 1 : 0 }
+        try scaleBytes.withUnsafeBytes { try handle.write(contentsOf: $0) }
+        let pad = vecOff - (scaleOff + total)
+        if pad > 0 { try handle.write(contentsOf: Data(count: pad)) }
+        if let matrix {
+            let baseBytes = matrix.rows * Vectors.rowBytes
+            try handle.write(contentsOf: UnsafeRawBufferPointer(start: matrix.halves, count: baseBytes))
+        }
+        if !deltaHalves.isEmpty {
+            try deltaHalves.withUnsafeBytes { try handle.write(contentsOf: $0) }
+        }
+        try handle.synchronize()
+        try handle.close()
+        _ = try? FileManager.default.removeItem(at: vectorsCacheURL)
+        try FileManager.default.moveItem(at: tmp, to: vectorsCacheURL)
+    }
+
+    private func loadVectorsCache(expectedRows: Int, expectedMaxID: Int64, expectedGen: Int64,
+                                  expectedSource: String?) -> Bool {
+        let url = vectorsCacheURL
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), data.count >= 64 else { return false }
+        var magic: UInt64 = 0, rows: Int64 = 0, maxID: Int64 = 0, gen: Int64 = 0, srcLen: Int64 = 0, vecOff: Int64 = 0
+        data.withUnsafeBytes { raw in
+            let p = raw.bindMemory(to: Int64.self)
+            magic = UInt64(bitPattern: p[0])
+            rows = p[1]
+            maxID = p[2]
+            gen = p[3]
+            srcLen = p[4]
+            vecOff = p[5]
+        }
+        guard magic == Self.cacheMagic, rows == Int64(expectedRows), maxID == expectedMaxID,
+              gen == expectedGen, srcLen >= 0, vecOff >= 64 else { return false }
+        let total = Int(rows)
+        let sourceEnd = (64 + Int(srcLen) + 15) & ~15
+        let segOff = sourceEnd
+        let fileOff = segOff + total * 8
+        let modOff = fileOff + total * 8
+        let scaleOff = modOff + total
+        let needed = Int(vecOff) + total * Vectors.rowBytes
+        guard scaleOff + total <= Int(vecOff), data.count >= needed else { return false }
+        let src = String(data: data.subdata(in: 64..<(64 + Int(srcLen))), encoding: .utf8) ?? ""
+        guard src == (expectedSource ?? "") else { return false }
+        guard let mapped = VectorStorage(mappedFile: url, byteOffset: Int(vecOff), rows: total) else { return false }
+
+        var segs = [Int64](repeating: 0, count: total)
+        var files = [Int64](repeating: 0, count: total)
+        var kinds = [FileKind](repeating: .doc, count: total)
+        var mods = [Modality](repeating: .none, count: total)
+        var scales = [Bool](repeating: true, count: total)
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            segs.withUnsafeMutableBytes { $0.copyMemory(from: UnsafeRawBufferPointer(start: base + segOff, count: total * 8)) }
+            files.withUnsafeMutableBytes { $0.copyMemory(from: UnsafeRawBufferPointer(start: base + fileOff, count: total * 8)) }
+            let mp = (base + modOff).bindMemory(to: UInt8.self, capacity: total)
+            let sp = (base + scaleOff).bindMemory(to: UInt8.self, capacity: total)
+            for i in 0..<total {
+                kinds[i] = fileKind[files[i]] ?? .doc
+                mods[i] = switch mp[i] {
+                case 1: .text
+                case 2: .image
+                case 3: .audio
+                default: .none
+                }
+                scales[i] = sp[i] != 0
+            }
+        }
+        self.matrix = mapped
+        self.deltaHalves = []
+        self.rowSegment = segs
+        self.rowFile = files
+        self.rowKind = kinds
+        self.rowModality = mods
+        self.rowSetsScale = scales
+        return true
     }
 
     /// Frees the vectors' memory; keyword search keeps working.
     public func releaseVectors() {
         matrix = nil
+        deltaHalves = []
         rowFile = []
+        rowKind = []
         rowSegment = []
         rowModality = []
         rowSetsScale = []
+        loadedMaxSegmentID = 0
         vectorsLoaded = false
     }
 
@@ -116,37 +345,49 @@ public final class Searcher {
     public func search(_ text: String, queryVector: [Float]?, kinds: Set<FileKind>? = nil, limit: Int = 20,
                        zGate: Double = 2.0, wordWeight: Double? = nil, prefixLast: Bool = false,
                        contentOnly: Bool = false) throws -> [SearchHit] {
+        try searchWithCounts(text, queryVector: queryVector, kinds: kinds, limit: limit, zGate: zGate,
+                             wordWeight: wordWeight, prefixLast: prefixLast, contentOnly: contentOnly).hits
+    }
+
+    /// Executes vector + keyword search once and returns both the filtered top hits and strong-match counts by kind.
+    public func searchWithCounts(_ text: String, queryVector: [Float]?, kinds: Set<FileKind>? = nil, limit: Int = 20,
+                                 zGate: Double = 2.0, wordWeight: Double? = nil, prefixLast: Bool = false,
+                                 contentOnly: Bool = false) throws -> (hits: [SearchHit], counts: [FileKind: Int]) {
         let queryVector = contentOnly ? nil : queryVector
         let wordWeight = wordWeight ?? (isCode ? Self.codeWordWeight : Self.wordWeight)
         if queryVector != nil, !vectorsLoaded { try reload() }
         let fileKind = self.fileKind
         let allowed = { (file: Int64) -> Bool in kinds == nil || fileKind[file].map { kinds!.contains($0) } ?? false }
 
-        // Meaning: score every vector on this query's scale (`meaning`), keep each file's best segment.
-        var best: [Int64: (z: Double, cosine: Double, row: Int)] = [:]
+        // Meaning: score every vector once, keep each file's best segment (using flat `rowKind` with zero dict lookups).
+        var bestAll: [Int64: (z: Double, cosine: Double, row: Int)] = [:]
         if let query = queryVector, query.count == Vectors.dimension, !rowFile.isEmpty {
             let scores = score(query)
             let meaning = Self.meaning(scores, rowModality, setsScale: rowSetsScale)
-            for row in 0..<scores.count where allowed(rowFile[row]) {
+            bestAll.reserveCapacity(min(scores.count, 512))
+            for row in 0..<scores.count {
+                let fileID = rowFile[row]
                 let z = meaning[row]
-                if z > (best[rowFile[row]]?.z ?? -.infinity) { best[rowFile[row]] = (z, Double(scores[row]), row) }
+                if z > (bestAll[fileID]?.z ?? -.infinity) {
+                    bestAll[fileID] = (z, Double(scores[row]), row)
+                }
             }
         }
+        let best: [Int64: (z: Double, cosine: Double, row: Int)]
+        if let kinds {
+            best = bestAll.filter { fileKind[$0.key].map(kinds.contains) ?? false }
+        } else {
+            best = bestAll
+        }
 
-        // Words: FTS5 with Porter stemming over file names, folder names, OCR, page and document text. A name from code
-        // ("quantize_row_q8_0_ref") is matched as one phrase, as it's written.
+        // Words: FTS5 with Porter stemming over file names, folder names, OCR, page and document text.
         let terms = Self.terms(text)
         let highlightTerms = Self.rawTerms(text)
         let contentFilter = contentOnly ? " AND s.kind != 'name'" : ""
         let identifier = isCode ? CodeLookup.identifier(text) : nil
-        var words: [(file: Int64, segment: Int64, snippet: String?)] = []
-        var coverage: [Int64: Double] = [:]   // share of the query's words found anywhere in the file
+        var wordsAll: [(file: Int64, segment: Int64, snippet: String?)] = []
+        var coverageAll: [Int64: Double] = [:]
         var patterns = identifier.map { [CodeLookup.phrase($0)] } ?? Self.patterns(terms, prefixLast: prefixLast)
-        // A word that's in no file as typed matches as the start of longer words, as the last word does while it's
-        // being typed: "grok" finds "Grok4" and "Grokipedia" (stemming only covers endings, as in "grokking").
-        // Otherwise a file the panel showed while you typed dropped out once you stopped. A word that is in the index
-        // as typed stays whole, so "cat" doesn't bring in "category"; so does a word of two letters, the start of too
-        // many words to stand for one.
         if identifier == nil {
             for index in terms.indices where !SearchText.containsCJK(terms[index]) && terms[index].count >= 3 && !patterns[index].hasSuffix("*") {
                 if try !isIndexed(patterns[index], contentOnly: contentOnly) { patterns[index] += "*" }
@@ -160,95 +401,123 @@ public final class Searcher {
                 WHERE fts MATCH ?\(contentFilter) ORDER BY bm25(fts, 3.0, 1.0) LIMIT 1000
                 """, [.text(patterns.joined(separator: " OR "))]) { row in
                 let file = row.int(0)
-                guard words.count < 100, allowed(file), seen.insert(file).inserted else { return }
-                // Text that normalizing changed is quoted as it's written (with its hamza, harakat, joiners, original CJK).
+                guard wordsAll.count < 200, seen.insert(file).inserted else { return }
                 let snippet = row.text(3).flatMap { SearchText.snippet($0, terms: highlightTerms) } ?? row.text(2)
-                words.append((file, row.int(1), snippet))
+                wordsAll.append((file, row.int(1), snippet))
             }
-            if !words.isEmpty {
-                let files = words.map { String($0.file) }.joined(separator: ",")
+            if !wordsAll.isEmpty {
+                let files = wordsAll.map { String($0.file) }.joined(separator: ",")
                 for pattern in patterns {
                     try store.db.query("""
                         SELECT DISTINCT s.file FROM fts JOIN segments s ON s.id = fts.rowid
                         WHERE fts MATCH ? AND s.file IN (\(files))\(contentFilter)
-                        """, [.text(pattern)]) { coverage[$0.int(0), default: 0] += 1 / Double(patterns.count) }
+                        """, [.text(pattern)]) { coverageAll[$0.int(0), default: 0] += 1 / Double(patterns.count) }
                 }
             }
         }
+        let words = wordsAll.filter { allowed($0.file) }.prefix(100)
 
-        // A file qualifies by standing out in meaning, or by containing at least half of the query's words.
-        // Score: meaning z + a bonus that grows with word coverage, + 1 for the kind the query asks for.
-        // One common word can't beat a strong meaning match; all the words of an exact lookup usually do.
-        // (This beat reciprocal-rank fusion on both evals, 2026-10-07: R@1 0.88 vs 0.73 synthetic, 0.86 vs 0.82 real.)
         let lookup = Self.isLookup(terms) || identifier != nil
         let (meaningWeight, wordsWeight) = lookup ? (0.5, wordWeight * 2) : (1, wordWeight)
         let hinted = Self.kindHints(text)
-        var candidates = Set(best.filter { $0.value.z >= zGate }.keys)
-        for (file, share) in coverage where share >= 0.5 { candidates.insert(file) }
-        var scored: [Int64: Double] = [:]
-        for file in candidates {
-            var score = meaningWeight * max(best[file]?.z ?? 0, 0) + wordsWeight * pow(coverage[file] ?? 0, 1.5)
+
+        var candidatesAll = Set(bestAll.filter { $0.value.z >= zGate }.keys)
+        for (file, share) in coverageAll where share >= 0.5 { candidatesAll.insert(file) }
+        var scoredAll: [Int64: Double] = [:]
+        scoredAll.reserveCapacity(candidatesAll.count)
+        for file in candidatesAll {
+            var score = meaningWeight * max(bestAll[file]?.z ?? 0, 0) + wordsWeight * pow(coverageAll[file] ?? 0, 1.5)
             if let kind = fileKind[file], hinted.contains(kind) { score += 1 }
-            scored[file] = score
+            scoredAll[file] = score
+        }
+        let sortedAll = scoredAll.sorted { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }
+        var counts: [FileKind: Int] = [:]
+        if let topScore = sortedAll.first?.value, topScore > 0 {
+            for entry in sortedAll where entry.value >= topScore * 0.5 {
+                if let k = fileKind[entry.key] { counts[k, default: 0] += 1 }
+            }
+        } else {
+            for entry in sortedAll {
+                if let k = fileKind[entry.key] { counts[k, default: 0] += 1 }
+            }
         }
 
+        let topEntries = Array(sortedAll.filter { allowed($0.key) }.prefix(limit))
         let wordRank = Dictionary(words.enumerated().map { ($0.element.file, ($0.offset + 1, $0.element)) },
                                   uniquingKeysWith: { first, _ in first })
-        var hits: [SearchHit] = []
-        for (file, score) in scored.sorted(by: { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) })
-            .prefix(limit) {
-            let rank = hits.count
+
+        // First pass: resolve segment IDs (and code focus lines for top 10 code hits).
+        var resolved: [(file: Int64, score: Double, segmentID: Int64, focus: Double?,
+                        semantic: (z: Double, cosine: Double, row: Int)?,
+                        keyword: (Int, (file: Int64, segment: Int64, snippet: String?))?)] = []
+        resolved.reserveCapacity(topEntries.count)
+        for (rank, (file, score)) in topEntries.enumerated() {
             let semantic = best[file]
             let keyword = wordRank[file]
-            // Point at the best meaning segment if it stands out; else at the segment the words matched.
             let useMeaning = semantic.map { $0.z >= zGate || keyword == nil } ?? false
             guard var segmentID = useMeaning ? semantic.map({ rowSegment[$0.row] }) : keyword?.1.segment else { continue }
             var focus: Double?
             if isCode {
-                // Where a name is defined is looked for in the first 10 results only: a name used all over a big repo
-                // (ggml_tensor) is in hundreds of stretches of every file that has it (2026-10-09, llama.cpp and two
-                // more repos: 560 → 100 ms a search; the others take 10–50 ms).
                 (segmentID, focus) = try codePlace(file: file, segment: segmentID,
                                                    identifier: rank < 10 ? identifier : nil, query: text, terms: terms,
                                                    wordsHere: keyword?.1.segment == segmentID || identifier != nil)
             }
-            var path = "", kind = FileKind.doc, modified = 0.0, size: Int64 = 0, info: [String: String] = [:]
-            try store.db.query("SELECT path, kind, mtime, size, info FROM files WHERE id = ?", [.int(file)]) {
-                path = $0.text(0) ?? ""
-                kind = FileKind(rawValue: $0.text(1) ?? "") ?? .doc
-                modified = $0.double(2)
-                size = $0.int(3)
-                if let json = $0.text(4)?.data(using: .utf8) {
-                    info = (try? JSONSerialization.jsonObject(with: json) as? [String: String]) ?? [:]
-                }
-            }
-            var segment = SegmentKind.name, loc: Double?, locEnd: Double?, storedExcerpt: String?
-            try store.db.query("SELECT kind, loc, loc_end, excerpt FROM segments WHERE id = ?", [.int(segmentID)]) {
-                segment = SegmentKind(rawValue: $0.text(0) ?? "") ?? .name
-                loc = $0.isNull(1) ? nil : $0.double(1)
-                locEnd = $0.isNull(2) ? nil : $0.double(2)
-                storedExcerpt = $0.text(3)
-            }
-            // Quote the matched words only when they come from the segment we point at, so a PDF hit on page 5
-            // never shows page 2's words. A segment with no place and no text of its own (a screenshot's image
-            // vector) can borrow them from its file's OCR text, which describes the same picture.
-            var snippet = keyword.flatMap { $0.1.segment == segmentID ? $0.1.snippet : nil }
-                .flatMap { $0.contains("«") ? excerpt($0, limit: 400) : nil }
-            if snippet == nil, storedExcerpt == nil, loc == nil, let match = keyword?.1,
-               let text = match.snippet, text.contains("«") {
-                var matchedKind: String?
-                try store.db.query("SELECT kind FROM segments WHERE id = ?", [.int(match.segment)]) {
-                    matchedKind = $0.text(0)
-                }
-                if matchedKind != SegmentKind.name.rawValue { snippet = excerpt(text, limit: 400) }
-            }
-            hits.append(SearchHit(path: path, kind: kind, score: score, z: semantic?.z, cosine: semantic?.cosine,
-                                  keywordRank: keyword?.0, segment: segment, segmentID: segmentID, loc: loc,
-                                  locEnd: locEnd,
-                                  excerpt: snippet ?? storedExcerpt, modified: modified, size: size, info: info,
-                                  focus: focus))
+            resolved.append((file, score, segmentID, focus, semantic, keyword))
         }
-        return hits
+
+        // Batch hydrate files and segments in 2 queries instead of 240–360 N+1 round trips!
+        guard !resolved.isEmpty else { return ([], counts) }
+        let fileIDsCSV = Set(resolved.map { $0.file }).map(String.init).joined(separator: ",")
+        var segIDSet = Set(resolved.map { $0.segmentID })
+        for item in resolved {
+            if let kwSeg = item.keyword?.1.segment { segIDSet.insert(kwSeg) }
+        }
+        let segIDsCSV = segIDSet.map(String.init).joined(separator: ",")
+
+        var fileMeta: [Int64: (path: String, kind: FileKind, modified: Double, size: Int64, info: [String: String])] = [:]
+        fileMeta.reserveCapacity(resolved.count)
+        try store.db.query("SELECT id, path, kind, mtime, size, info FROM files WHERE id IN (\(fileIDsCSV))") { row in
+            var info: [String: String] = [:]
+            if let json = row.text(5)?.data(using: .utf8) {
+                info = (try? JSONSerialization.jsonObject(with: json) as? [String: String]) ?? [:]
+            }
+            fileMeta[row.int(0)] = (
+                row.text(1) ?? "",
+                FileKind(rawValue: row.text(2) ?? "") ?? .doc,
+                row.double(3),
+                row.int(4),
+                info
+            )
+        }
+        var segMeta: [Int64: (kind: SegmentKind, loc: Double?, locEnd: Double?, excerpt: String?)] = [:]
+        segMeta.reserveCapacity(segIDSet.count)
+        try store.db.query("SELECT id, kind, loc, loc_end, excerpt FROM segments WHERE id IN (\(segIDsCSV))") { row in
+            segMeta[row.int(0)] = (
+                SegmentKind(rawValue: row.text(1) ?? "") ?? .name,
+                row.isNull(2) ? nil : row.double(2),
+                row.isNull(3) ? nil : row.double(3),
+                row.text(4)
+            )
+        }
+
+        var hits: [SearchHit] = []
+        hits.reserveCapacity(resolved.count)
+        for item in resolved {
+            guard let fm = fileMeta[item.file], let sm = segMeta[item.segmentID] else { continue }
+            var snippet = item.keyword.flatMap { $0.1.segment == item.segmentID ? $0.1.snippet : nil }
+                .flatMap { $0.contains("«") ? excerpt($0, limit: 400) : nil }
+            if snippet == nil, sm.excerpt == nil, sm.loc == nil, let match = item.keyword?.1,
+               let text = match.snippet, text.contains("«"),
+               segMeta[match.segment]?.kind != .name {
+                snippet = excerpt(text, limit: 400)
+            }
+            hits.append(SearchHit(path: fm.path, kind: fm.kind, score: item.score, z: item.semantic?.z,
+                                  cosine: item.semantic?.cosine, keywordRank: item.keyword?.0, segment: sm.kind,
+                                  segmentID: item.segmentID, loc: sm.loc, locEnd: sm.locEnd,
+                                  excerpt: snippet ?? sm.excerpt, modified: fm.modified, size: fm.size, info: fm.info,
+                                  focus: item.focus))
+        }
+        return (hits, counts)
     }
 
     /// Code: the stretch to point at, and the line in it to open at. A name looked up points at the stretch that
@@ -294,54 +563,73 @@ public final class Searcher {
         return hits.prefix { $0.score >= top * ratio }.count
     }
 
-    /// Cosine similarity of `query` with every stored vector (all are L2-normalized): a matrix-vector product, done a
-    /// block of rows at a time, each block turned into float32 first.
+    /// Cosine similarity of `query` with every stored vector (all are L2-normalized): multi-core Accelerate
+    /// chunked mat-vec on macOS, covering both the mapped base matrix and any incrementally appended tail rows.
     private func score(_ query: [Float]) -> [Float] {
-        let rows = rowFile.count
-        var scores = [Float](repeating: 0, count: rows)
-        guard let matrix, rows > 0 else { return scores }
-        query.withUnsafeBufferPointer { query in
-            scores.withUnsafeMutableBufferPointer { scores in
-                var row = 0
-                while row < rows {
-                    let count = min(VectorStorage.blockRows, rows - row)
-                    Vectors.floats(fromHalf: matrix.halves + row * Vectors.dimension, count: count * Vectors.dimension,
-                                   to: matrix.block)
-                    // (count × 768) · (768 × 1)
-                    Vectors.scores(of: matrix.block, count: count, query: query.baseAddress!,
-                                   into: scores.baseAddress! + row)
-                    row += count
+        let totalRows = rowFile.count
+        var scores = [Float](repeating: 0, count: totalRows)
+        guard totalRows > 0 else { return scores }
+        let baseRows = matrix?.rows ?? 0
+        query.withUnsafeBufferPointer { queryBuf in
+            scores.withUnsafeMutableBufferPointer { scoresBuf in
+                guard let qPtr = queryBuf.baseAddress, let sPtr = scoresBuf.baseAddress else { return }
+                #if canImport(Accelerate)
+                if let matrix, baseRows > 0 {
+                    Vectors.scoreHalves(matrix.halves, rows: baseRows, query: qPtr, into: sPtr)
                 }
+                let deltaRows = deltaHalves.count / Vectors.dimension
+                if deltaRows > 0 {
+                    deltaHalves.withUnsafeBufferPointer { dBuf in
+                        if let dPtr = dBuf.baseAddress {
+                            Vectors.scoreHalves(dPtr, rows: deltaRows, query: qPtr, into: sPtr + baseRows)
+                        }
+                    }
+                }
+                #else
+                let tile = UnsafeMutablePointer<Float>.allocate(capacity: VectorStorage.blockRows * Vectors.dimension)
+                defer { tile.deallocate() }
+                func run(_ halves: UnsafePointer<Float16>, count total: Int, offset: Int) {
+                    var row = 0
+                    while row < total {
+                        let count = min(VectorStorage.blockRows, total - row)
+                        Vectors.floats(fromHalf: halves + row * Vectors.dimension, count: count * Vectors.dimension, to: tile)
+                        Vectors.scores(of: tile, count: count, query: qPtr, into: sPtr + offset + row)
+                        row += count
+                    }
+                }
+                if let matrix, baseRows > 0 { run(matrix.halves, count: baseRows, offset: 0) }
+                let deltaRows = deltaHalves.count / Vectors.dimension
+                if deltaRows > 0 {
+                    deltaHalves.withUnsafeBufferPointer { dBuf in
+                        if let dPtr = dBuf.baseAddress { run(dPtr, count: deltaRows, offset: baseRows) }
+                    }
+                }
+                #endif
             }
         }
         return scores
     }
 
-    /// This query's meaning scores: each vector's cosine similarity minus the average of its modality (text, image and
-    /// audio vectors can sit at slightly different levels for the same query), in standard deviations of all of them
-    /// together. Within a modality that's the model's own order. Scaling each modality by its own deviation instead
-    /// inflated the narrow ones and buried PDF pages under pictures (2026-10-08, on the three evals: 91 → 94 of 105
-    /// queries with the right answer first).
-    ///
-    /// The scale (the averages and the deviation) comes from the vectors in `setsScale` (all by default): `search` leaves
-    /// out the later pages of long files, which are scored on it but don't move it. A book's hundreds of pages pulled the
-    /// text average down for every query, and documents rose over screenshots everywhere (2026-10-09, the testbed's long
-    /// files finished: real eval 24 → 22 of 26 first; 24 with the scale kept).
     static func meaning(_ scores: [Float], _ modality: [Modality], setsScale: [Bool]? = nil) -> [Double] {
         let means = modalityMeans(scores, modality, setsScale: setsScale)
-        let centered = zip(scores, modality).map { Double($0) - means[$1, default: 0] }
-        var count = 0.0, sum = 0.0
-        for row in centered.indices where setsScale?[row] ?? true {
+        let n = scores.count
+        var count = 0.0, sum = 0.0, sumSq = 0.0
+        for row in 0..<n where setsScale?[row] ?? true {
+            let c = Double(scores[row]) - means[modality[row], default: 0]
             count += 1
-            sum += centered[row]
+            sum += c
+            sumSq += c * c
         }
         let mean = sum / max(count, 1)
-        var squares = 0.0
-        for row in centered.indices where setsScale?[row] ?? true {
-            squares += (centered[row] - mean) * (centered[row] - mean)
+        let variance = max(0, sumSq / max(count, 1) - mean * mean)
+        let deviation = max(variance.squareRoot(), 0.02)
+        let invDev = 1.0 / deviation
+        var out = [Double](repeating: 0, count: n)
+        for row in 0..<n {
+            let c = Double(scores[row]) - means[modality[row], default: 0]
+            out[row] = (c - mean) * invDev
         }
-        let deviation = max((squares / max(count, 1)).squareRoot(), 0.02)
-        return centered.map { ($0 - mean) / deviation }
+        return out
     }
 
     /// The average score of each modality for this query. Small groups (< 20 vectors) take the average of all.

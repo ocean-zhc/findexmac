@@ -141,10 +141,23 @@ enum OpenWith {
         }
     }
 
+    private static let metadataCacheLock = NSLock()
+    nonisolated(unsafe) private static var metadataCache: [String: (meta: AppMetadata, at: Date)] = [:]
+    nonisolated(unsafe) private static let iconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 128
+        return cache
+    }()
+
     private static func systemMetadata(for url: URL) -> AppMetadata {
         let canonical = url.resolvingSymlinksInPath().standardizedFileURL
+        let key = canonical.path
+        let now = Date()
+        if let hit = metadataCacheLock.withLock({ metadataCache[key] }), now.timeIntervalSince(hit.at) < 30 {
+            return hit.meta
+        }
         let bundle = Bundle(url: canonical)
-        let rawName = FileManager.default.displayName(atPath: canonical.path)
+        let rawName = FileManager.default.displayName(atPath: key)
         let trimmedName: String
         if rawName.lowercased().hasSuffix(".app"), rawName.count > 4 {
             trimmedName = String(rawName.dropLast(4))
@@ -154,12 +167,17 @@ enum OpenWith {
             trimmedName = canonical.deletingPathExtension().lastPathComponent
         }
         let version = bundle?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        return AppMetadata(
+        let meta = AppMetadata(
             canonical: canonical,
             bundleIdentifier: bundle?.bundleIdentifier,
             name: trimmedName,
             version: version
         )
+        metadataCacheLock.withLock {
+            if metadataCache.count > 256 { metadataCache.removeAll(keepingCapacity: true) }
+            metadataCache[key] = (meta, now)
+        }
+        return meta
     }
 
     private static func supplementalApplications(for fileURL: URL, workspace: NSWorkspace) -> [URL] {
@@ -184,9 +202,12 @@ enum OpenWith {
     }
 
     static func icon(for appURL: URL) -> NSImage {
+        let key = appURL.path as NSString
+        if let cached = iconCache.object(forKey: key) { return cached }
         let base = NSWorkspace.shared.icon(forFile: appURL.path)
         let copy = (base.copy() as? NSImage) ?? base
         copy.size = NSSize(width: 16, height: 16)
+        iconCache.setObject(copy, forKey: key)
         return copy
     }
 

@@ -24,6 +24,7 @@ nonisolated final class Localization: @unchecked Sendable {
     @ObservationIgnored private let lock = NSLock()
     @ObservationIgnored private var storedLanguage: AppLanguage
     @ObservationIgnored private let bundles: [AppLanguage: Bundle]
+    @ObservationIgnored private var cache: [AppLanguage: [String: String]] = [:]
 
     init(defaults: UserDefaults, bundle: Bundle? = nil) {
         self.defaults = defaults
@@ -54,7 +55,12 @@ nonisolated final class Localization: @unchecked Sendable {
 
     @MainActor func setLanguage(_ language: AppLanguage) {
         guard self.language != language else { return }
-        withMutation(keyPath: \.language) { lock.withLock { storedLanguage = language } }
+        withMutation(keyPath: \.language) {
+            lock.withLock {
+                storedLanguage = language
+                cache.removeAll()
+            }
+        }
         defaults.set(language.rawValue, forKey: Self.preferenceKey)
         NotificationCenter.default.post(name: .appLanguageChanged, object: self)
     }
@@ -62,21 +68,45 @@ nonisolated final class Localization: @unchecked Sendable {
     func string(_ value: String.LocalizationValue) -> String {
         let language = self.language
         let source = String(localized: value, table: "_SourceFallback", bundle: bundles[.english]!, locale: AppLanguage.english.locale)
+        return resolve(key: source, language: language, value: value)
+    }
+
+    func text(_ key: String) -> String {
+        let language = self.language
+        if let hit = lock.withLock({ cache[language]?[key] }) { return hit }
+        let resolved = resolve(key: key, language: language, value: String.LocalizationValue(stringLiteral: key))
+        lock.withLock {
+            if (cache[language]?.count ?? 0) > 2048 { cache[language]?.removeAll(keepingCapacity: true) }
+            cache[language, default: [:]][key] = resolved
+        }
+        return resolved
+    }
+
+    private func resolve(key source: String, language: AppLanguage, value: String.LocalizationValue) -> String {
+        if let hit = lock.withLock({ cache[language]?[source] }) { return hit }
         var english = source
         for table in Self.tables {
             let translated = String(localized: value, table: table, bundle: bundles[.english]!, locale: AppLanguage.english.locale)
             if translated != source { english = translated; break }
         }
-        guard language != .english else { return english }
-        let fallback = String(localized: value, table: "_SourceFallback", bundle: bundles[language]!, locale: language.locale)
-        for table in Self.tables {
-            let translated = String(localized: value, table: table, bundle: bundles[language]!, locale: language.locale)
-            if translated != fallback { return translated }
+        let result: String
+        if language == .english {
+            result = english
+        } else {
+            let fallback = String(localized: value, table: "_SourceFallback", bundle: bundles[language]!, locale: language.locale)
+            var found = english
+            for table in Self.tables {
+                let translated = String(localized: value, table: table, bundle: bundles[language]!, locale: language.locale)
+                if translated != fallback { found = translated; break }
+            }
+            result = found
         }
-        return english
+        lock.withLock {
+            if (cache[language]?.count ?? 0) > 2048 { cache[language]?.removeAll(keepingCapacity: true) }
+            cache[language, default: [:]][source] = result
+        }
+        return result
     }
-
-    func text(_ key: String) -> String { string(String.LocalizationValue(stringLiteral: key)) }
 }
 
 /// Literal/interpolated UI text. Interpolation preserves the localization key and typed format arguments.

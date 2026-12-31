@@ -166,7 +166,9 @@ pub struct Git {
     bin: Option<std::path::PathBuf>,
     repos: Mutex<Vec<Arc<Repo>>>,
     /// Folder → the repo holding it (None: none), as found walking up.
-    dirs: Mutex<HashMap<Vec<u8>, Option<Arc<Repo>>>>,
+    dirs: RwLock<HashMap<Vec<u8>, Option<Arc<Repo>>>>,
+    /// Cached `trusted()` verdicts keyed by `(size, mtime_ns)` of `.git/config`.
+    trust_cache: Mutex<HashMap<Vec<u8>, ((u64, u64), bool)>>,
     work: Mutex<Sender<Arc<Repo>>>,
 }
 
@@ -212,8 +214,14 @@ fn ms() -> u64 {
 impl Git {
     pub fn new(home: &str) -> Arc<Git> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let g =
-            Arc::new(Git { home: home.as_bytes().to_vec(), bin: git_bin(), repos: Mutex::default(), dirs: Mutex::default(), work: Mutex::new(tx) });
+        let g = Arc::new(Git {
+            home: home.as_bytes().to_vec(),
+            bin: git_bin(),
+            repos: Mutex::default(),
+            dirs: RwLock::default(),
+            trust_cache: Mutex::default(),
+            work: Mutex::new(tx),
+        });
         let w = g.clone();
         std::thread::Builder::new().name("findex-index-git".into()).spawn(move || w.worker(rx)).expect("spawn");
         g
@@ -225,11 +233,15 @@ impl Git {
     pub fn repo(&self, path: &[u8]) -> Option<Arc<Repo>> {
         self.bin.as_ref()?;
         let dir = &path[..path.iter().rposition(|&b| b == b'/').unwrap_or(0)];
-        let mut memo = self.dirs.lock().unwrap();
+        // Fast path: shared read lock hit with zero disk syscalls.
+        if let Some(r) = self.dirs.read().unwrap().get(dir) {
+            return r.clone();
+        }
+        // Walk upward without holding any lock during `symlink_metadata`.
         let mut seen = Vec::new();
         let mut d = dir;
         let found = loop {
-            if let Some(r) = memo.get(d) {
+            if let Some(r) = self.dirs.read().unwrap().get(d) {
                 break r.clone();
             }
             seen.push(d.to_vec());
@@ -241,6 +253,7 @@ impl Git {
                 _ => break None,
             }
         };
+        let mut memo = self.dirs.write().unwrap();
         if memo.len() > 100_000 {
             memo.clear();
         }
@@ -318,15 +331,17 @@ impl Git {
         // A memoized folder that gained or lost a `.git` (git init, rm -rf)
         // makes the memo stale.
         {
-            let mut memo = self.dirs.lock().unwrap();
-            let stale = dirs.iter().any(|(d, _)| {
-                memo.get(*d).is_some_and(|r| {
-                    let root = r.as_ref().is_some_and(|r| r.root == *d);
-                    root != std::fs::symlink_metadata(OsStr::from_bytes(&[d, &b"/.git"[..]].concat())).is_ok()
-                })
-            });
+            let candidates: Vec<(Vec<u8>, bool)> = {
+                let memo = self.dirs.read().unwrap();
+                dirs.iter()
+                    .filter_map(|(d, _)| memo.get(*d).map(|r| (d.to_vec(), r.as_ref().is_some_and(|r| r.root == *d))))
+                    .collect()
+            };
+            let stale = candidates
+                .iter()
+                .any(|(d, was_root)| *was_root != std::fs::symlink_metadata(OsStr::from_bytes(&[d.as_slice(), b"/.git"].concat())).is_ok());
             if stale {
-                memo.clear();
+                self.dirs.write().unwrap().clear();
             }
         }
         let repos = self.repos.lock().unwrap().clone();
@@ -406,7 +421,11 @@ impl Git {
         }
         repos.retain(|r| !idle.iter().any(|i| Arc::ptr_eq(i, r)));
         drop(repos);
-        self.dirs.lock().unwrap().retain(|_, r| r.as_ref().is_none_or(|r| !idle.iter().any(|i| Arc::ptr_eq(i, r))));
+        self.dirs.write().unwrap().retain(|_, r| r.as_ref().is_none_or(|r| !idle.iter().any(|i| Arc::ptr_eq(i, r))));
+        let mut tc = self.trust_cache.lock().unwrap();
+        for r in &idle {
+            tc.remove(&r.root);
+        }
     }
 
     /// Bring a repo's snapshot up to date: all of it the first time, then
@@ -448,12 +467,30 @@ impl Git {
     /// would then run with the daemon's Full Disk Access. Such a repo gets
     /// no status.
     fn trusted(&self, root: &[u8]) -> bool {
-        let filters = self.run(root, &["config", "--local", "--includes", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"], &[]);
-        if filters.as_ref().is_some_and(|f| !f.is_empty()) {
-            eprintln!("{} git: {} configures its own filters; not reading its status", findex_index::query::now_secs(), String::from_utf8_lossy(root));
-            return false;
+        let cfg_path = [root, b"/.git/config"].concat();
+        let stamp = std::fs::metadata(OsStr::from_bytes(&cfg_path)).ok().map(|m| {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos() as u64);
+            (m.len(), mtime)
+        });
+        if let Some(stamp) = stamp
+            && let Some(&(cached_stamp, ok)) = self.trust_cache.lock().unwrap().get(root)
+            && cached_stamp == stamp
+        {
+            return ok;
         }
-        true
+        let filters = self.run(root, &["config", "--local", "--includes", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"], &[]);
+        let ok = !filters.as_ref().is_some_and(|f| !f.is_empty());
+        if !ok {
+            eprintln!("{} git: {} configures its own filters; not reading its status", findex_index::query::now_secs(), String::from_utf8_lossy(root));
+        }
+        if let Some(stamp) = stamp {
+            self.trust_cache.lock().unwrap().insert(root.to_vec(), (stamp, ok));
+        }
+        ok
     }
 
     /// The commit HEAD is at (empty before the first).

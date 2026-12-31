@@ -35,14 +35,14 @@
 
 - **双引擎融合检索**：本地 8-bit Metal 推理的 EmbeddingGemma 2（740M 参数，768 维跨模态向量）结合 Rust `findex-index` 全盘索引（`getattrlistbulk` + `FSEvents`，文件名匹配约 0.12 ms、正文索引毫秒响应），通过 RRF（`k=60`）合并排序。
 - **多模态与精确查找并轨**：可用自然语言检索照片画面、截图（Apple Vision OCR）、PDF 页面、音频播客与视频片段，也支持文件名拼写容错、正则、符号定义、Git 状态与查询语法过滤。
-- **原生 macOS 体验**：支持 `⇧⌘Space` 全局悬浮搜索面板、主搜索窗、菜单栏状态托盘与 Liquid Glass 深浅双主题；支持快速预览与定位跳转（PDF 页码、音视频时间点、代码行号）。
+- **原生 macOS 旗舰体验**：macOS 端已全面收敛至原生 Swift `FindexApp`，支持 macOS 26+ 原生 `NSGlassEffectView` / SwiftUI Liquid Glass（清透 / 标准 / 磨砂三档材质及深浅双主题，自动回退 macOS 14–15 毛玻璃）、`.nonactivatingPanel` 不打断全屏的 `⇧⌘Space` 全局悬浮面板、主搜索窗（含自动 / 列表 / 画廊视图与 2D 键盘导航）以及 Quick Look 定位跳转（PDF 页码、音视频时间点、代码行号）。
 - **完全离线与隐私优先**：索引、OCR、多模态向量推理与检索全部在本机完成，不上传文件内容，无付费校验联网，默认禁用后台自动更新。
 
 ## 仓库结构
 
 | 目录 / 文件 | 说明 |
 | --- | --- |
-| `core/` | Swift 多模态语义引擎（`FindexKit` / `findex-engine`）、原生 macOS 界面（`FindexApp`）与 Liquid Glass Tauri 壳（`core/shell/`），含构建与打包脚本。 |
+| `core/` | macOS 唯一旗舰原生 Swift 应用（`FindexApp` + `FindexKit` + `findex-engine`）及跨平台 Tauri 壳（`core/shell/`，仅用于 Windows/Linux 构建），含构建与打包脚本。 |
 | `indexer/` | Rust 全盘文件名与正文 Trigram 检索引擎（`findex-index` CLI、守护进程与 MCP 接口）。 |
 | `promo-video/` | 基于 Remotion 的 4K 产品宣传片工程与分镜规范（`DESIGN-SPEC.md`）。 |
 | `AGENTS.md` / `CLAUDE.md` | 仓库级协作与安全约定。 |
@@ -57,13 +57,13 @@ xattr -cr /Applications/Findex.app
 
 ## 本地构建与开发
 
-### 1. 桌面应用（Liquid Glass Tauri DMG，未公证）
+### 1. macOS 原生旗舰桌面应用（Swift `FindexApp` + Liquid Glass，未公证）
 
-- **环境要求**：macOS 14+（推荐 Apple Silicon）、Xcode / Command Line Tools、Rust + Cargo、Node.js + pnpm、CMake。
-- **一键构建并打包 DMG**：产物输出至 `core/build.noindex/release/Findex-<version>-<arch>.dmg`（ad-hoc 签名，未公证）：
+- **环境要求**：macOS 14+（推荐 Apple Silicon；macOS 26+ 启用原生 Liquid Glass）、Xcode / Command Line Tools、Rust + Cargo、CMake。
+- **一键构建并打包 ULMO DMG**：产物输出至 `core/build.noindex/release/Findex-<version>-<arch>.dmg`（ad-hoc 签名，未公证）：
 
 ```bash
-./core/scripts/package-macos-shell.sh
+./core/scripts/package-macos.sh
 ```
 
 - **仅构建 Swift 原生应用**：产物输出至 `core/build.noindex/Findex.app`。首次构建会自动拉取 `llama.cpp` 并应用 `core/scripts/llama.cpp-no-logits.patch`。
@@ -71,6 +71,8 @@ xattr -cr /Applications/Findex.app
 ```bash
 ./core/build.sh
 ```
+
+> 说明：`core/shell/` 及 `core/scripts/package-macos-shell.sh` 仅作为遗留 macOS Tauri 脚本保留（`core/shell/` 仍服务于 Windows / Linux 跨平台构建）。
 
 ### 2. Rust 全盘检索引擎 `indexer/`
 

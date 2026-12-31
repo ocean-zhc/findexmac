@@ -4,24 +4,28 @@ import Foundation
 /// development (launch, sync, search and indexing timings), so lines say what happened and how long it took.
 nonisolated final class AppLog: @unchecked Sendable {
     static let shared = AppLog()
-    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "Findex.AppLog", qos: .utility)
     private var file: FileHandle?
 
     func open(in folder: URL) {
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let url = folder.appendingPathComponent("app.log")
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: nil)
+        queue.async { [self] in
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let url = folder.appendingPathComponent("app.log")
+            if !FileManager.default.fileExists(atPath: url.path) {
+                FileManager.default.createFile(atPath: url.path, contents: nil)
+            }
+            guard let handle = try? FileHandle(forWritingTo: url) else { return }
+            handle.seekToEndOfFile()
+            file = handle
         }
-        guard let handle = try? FileHandle(forWritingTo: url) else { return }
-        handle.seekToEndOfFile()
-        lock.withLock { file = handle }
     }
 
     func write(_ message: String) {
         let data = Data("\(Self.timestamp()) \(message)\n".utf8)
-        lock.withLock { file?.write(data) }
-        FileHandle.standardError.write(data)
+        queue.async { [self] in
+            file?.write(data)
+            FileHandle.standardError.write(data)
+        }
     }
 
     /// Local wall-clock time with milliseconds, e.g. "03:41:07.218".

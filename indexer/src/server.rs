@@ -95,12 +95,20 @@ pub fn stop(dir: &Path) -> Result<(), String> {
 }
 
 /// How long the cores stay clocked up after an answer to a client that is
-/// still connected (typing): most gaps between keystrokes are shorter.
-const WARM: Duration = Duration::from_millis(250);
+/// still connected (typing): narrowed from 250ms to curb idle P-core spin.
+const WARM: Duration = Duration::from_millis(40);
 
 fn handle(mut conn: UnixStream, cx: &Ctx) {
     // Content searches run on this thread: keep them on performance cores.
     unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
+    findex_index::alloc::keep_on_this_thread();
+    struct DrainOnExit;
+    impl Drop for DrainOnExit {
+        fn drop(&mut self) {
+            findex_index::alloc::drain();
+        }
+    }
+    let _drain = DrainOnExit;
     let Ok(r) = conn.try_clone() else { return };
     let mut out = Vec::new();
     for line in BufReader::new(r).lines() {
@@ -109,11 +117,11 @@ fn handle(mut conn: UnixStream, cx: &Ctx) {
             continue;
         }
         out.clear();
-        respond(&line, cx, &mut out);
+        let want_warm = respond(&line, cx, &mut out);
         if conn.write_all(&out).is_err() {
             return;
         }
-        if waiting(&conn) {
+        if want_warm && waiting(&conn) {
             cx.engine.keep_warm(WARM);
         }
     }
@@ -128,12 +136,17 @@ fn waiting(conn: &UnixStream) -> bool {
     n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
 }
 
-/// The answer to one request line, as one line of JSON.
-fn respond(line: &str, cx: &Ctx, out: &mut Vec<u8>) {
+/// The answer to one request line, as one line of JSON. Returns whether the
+/// caller allowed short spin-warming after replying (`"warm": false` opts out).
+fn respond(line: &str, cx: &Ctx, out: &mut Vec<u8>) -> bool {
     let v: Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        Err(e) => return put(out, &json!({"ok": false, "error": format!("bad json: {e}")})),
+        Err(e) => {
+            put(out, &json!({"ok": false, "error": format!("bad json: {e}")}));
+            return false;
+        }
     };
+    let want_warm = v.get("warm").and_then(Value::as_bool).unwrap_or(true);
     let id = v.get("id").unwrap_or(&Value::Null);
     match run(&v, cx) {
         Ok(Reply::Hits(found, took_us, next, annotate)) => {
@@ -156,6 +169,7 @@ fn respond(line: &str, cx: &Ctx, out: &mut Vec<u8>) {
         }
         Err(e) => put(out, &json!({"ok": false, "error": e, "id": id})),
     }
+    want_warm
 }
 
 fn put(out: &mut Vec<u8>, v: &impl serde::Serialize) {

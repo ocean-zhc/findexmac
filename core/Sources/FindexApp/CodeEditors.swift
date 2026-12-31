@@ -63,8 +63,26 @@ nonisolated struct CodeEditor: Identifiable, Hashable, Sendable {
 
     /// Where code results open now (`AppController.setCodeEditor`).
     @MainActor static var current = defaultApp
+    @MainActor private static var cachedInstalled: [CodeEditor]?
 
     @MainActor static var installed: [CodeEditor] {
+        if let cachedInstalled { return cachedInstalled }
+        let found = scanInstalled()
+        cachedInstalled = found
+        return found
+    }
+
+    /// Scans the 23 known IDEs off `@MainActor` so app launch never blocks on LaunchServices IPC.
+    static func refreshInstalledAsync(preferredID: String? = nil) async -> [CodeEditor] {
+        let found = await Task.detached(priority: .utility) { scanInstalled() }.value
+        return await MainActor.run {
+            cachedInstalled = found
+            if let preferredID { current = chosen(preferredID) }
+            return found
+        }
+    }
+
+    private static func scanInstalled() -> [CodeEditor] {
         known.filter { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0.id) != nil }
     }
 

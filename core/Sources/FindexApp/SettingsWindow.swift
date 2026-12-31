@@ -4,13 +4,12 @@ import Observation
 import SwiftUI
 
 enum SettingsTab: String, CaseIterable {
-    case general, folders, code, storage
+    case general, folders, storage
 
     var title: String {
         switch self {
         case .general: L("General")
         case .folders: L("Folders")
-        case .code: L("Code")
         case .storage: L("Storage")
         }
     }
@@ -19,7 +18,6 @@ enum SettingsTab: String, CaseIterable {
         switch self {
         case .general: "gearshape"
         case .folders: "folder"
-        case .code: "chevron.left.forwardslash.chevron.right"
         case .storage: "internaldrive"
         }
     }
@@ -31,8 +29,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     let state: SettingsState
     /// Folders → Add Folders…, a sheet on this window.
     let addSheet: AddFoldersController
-    /// Code → Add Folders… (code search's folders), a sheet on this window.
-    let codeSheet: AddFoldersController
     private unowned let app: AppController
     private var window: NSWindow?
     private var tabs: NSTabViewController?
@@ -41,28 +37,19 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.app = app
         state = SettingsState(app: app)
         addSheet = AddFoldersController(app: app)
-        codeSheet = AddFoldersController(app: app, code: true)
         super.init()
         NotificationCenter.default.addObserver(self, selector: #selector(languageChanged),
                                                name: .appLanguageChanged, object: nil)
         state.addFolders = { [weak self] in self?.addFolders() }
-        state.addCodeFolders = { [weak self] in self?.addCodeFolders() }
-        for sheet in [addSheet, codeSheet] {
-            sheet.onAdded = { [weak self] in
-                guard let self else { return }
-                Task { await self.state.refresh() }
-            }
+        addSheet.onAdded = { [weak self] in
+            guard let self else { return }
+            Task { await self.state.refresh() }
         }
     }
 
     /// Opens Add Folders on the Folders tab.
     func addFolders() {
         addSheet.begin(on: window)
-    }
-
-    /// Opens the code folders' sheet on the Code tab.
-    func addCodeFolders() {
-        codeSheet.begin(on: window)
     }
 
     var isVisible: Bool { window?.isVisible == true }
@@ -124,7 +111,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         addSheet.end()
-        codeSheet.end()
         window?.contentViewController = nil
         window = nil
         tabs = nil
@@ -140,16 +126,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 final class SettingsState {
     var tab = SettingsTab.general
     private(set) var summaries: [Engine.RootSummary]?
-    private(set) var codeSummaries: [Engine.RootSummary] = []
     private(set) var indexSize: Int64 = 0
-    private(set) var codeIndexSize: Int64 = 0
     var launchAtLogin = false
     var loginProblem: String?
     var checksForUpdates = false
     @ObservationIgnored let app: AppController
     @ObservationIgnored var selectTab: (SettingsTab) -> Void = { _ in }
     @ObservationIgnored var addFolders: () -> Void = {}
-    @ObservationIgnored var addCodeFolders: () -> Void = {}
 
     init(app: AppController) {
         self.app = app
@@ -165,8 +148,6 @@ final class SettingsState {
         launchAtLogin = app.launchesAtLogin
         checksForUpdates = app.updates.automaticallyChecks
         indexSize = app.engine.indexSize
-        codeIndexSize = app.engine.codeIndexSize
-        codeSummaries = await app.engine.rootSummaries(code: true)
         summaries = await app.engine.rootSummaries()
     }
 
@@ -200,7 +181,6 @@ private struct SettingsPane: View {
                 switch tab {
                 case .general: GeneralSettings(state: state)
                 case .folders: FolderSettings(state: state)
-                case .code: CodeSettings(state: state)
                 case .storage: StorageSettings(state: state)
                 }
             }
@@ -230,6 +210,20 @@ private struct GeneralSettings: View {
                     Text(verbatim: "English").tag(AppLanguage.english)
                     Text(verbatim: "简体中文").tag(AppLanguage.simplifiedChinese)
                 }
+                Picker(L("Theme"), selection: Binding(get: { state.model.settings.themeMode },
+                                                     set: { state.app.setThemeMode($0) })) {
+                    ForEach(ThemeMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                Picker(L("Glass Style"), selection: Binding(get: { state.model.settings.glassStyle },
+                                                           set: { state.app.setGlassStyle($0) })) {
+                    ForEach(GlassStyle.allCases) { style in
+                        Text(style.title).tag(style)
+                    }
+                }
+            } header: {
+                Text(L("Appearance"))
             }
             Section {
                 LabeledContent {
@@ -256,6 +250,17 @@ private struct GeneralSettings: View {
                             .foregroundStyle(state.loginProblem == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.red))
                     }
                 }
+            }
+            Section {
+                Picker(L("Open code in"), selection: Binding(get: { CodeEditor.chosen(state.model.settings.codeEditor).id },
+                                                          set: { state.app.setCodeEditor($0) })) {
+                    ForEach(CodeEditor.installed) { editor in Text(editor.name).tag(editor.id) }
+                    Text(CodeEditor.defaultApp.name).tag(CodeEditor.defaultApp.id)
+                }
+            } footer: {
+                Text(L("A result opens there at the line that matched. Space shows the whole file in Quick Look."))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
             Section {
                 Toggle(isOn: Binding(get: { state.checksForUpdates }, set: { on in
@@ -321,7 +326,7 @@ private struct FolderSettings: View {
             Section {
                 ForEach(state.model.settings.excludedFolders, id: \.path) { folder in
                     HStack {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: folder.path))
+                        Image(nsImage: IconCache.shared.icon(for: folder, isDirectory: true))
                             .resizable()
                             .frame(width: 18, height: 18)
                         Text(tildePath(folder.path)).lineLimit(1).truncationMode(.middle)
@@ -494,7 +499,7 @@ private struct FolderStatusRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: summary.missing ? "/Volumes" : summary.path))
+            Image(nsImage: IconCache.shared.icon(for: URL(fileURLWithPath: summary.missing ? "/Volumes" : summary.path), isDirectory: true))
                 .resizable()
                 .frame(width: 32, height: 32)
                 .opacity(summary.missing ? 0.5 : 1)
@@ -715,9 +720,6 @@ private struct StorageSettings: View {
             }
             Section(L("Index")) {
                 LabeledContent(L("Size on disk"), value: bytes(state.indexSize))
-                if state.model.hasCode {
-                    LabeledContent(L("Code index"), value: bytes(state.codeIndexSize))
-                }
                 LabeledContent(L("Location")) {
                     PathButton(url: state.model.settings.indexDirectory)
                 }
@@ -736,144 +738,6 @@ private struct StorageSettings: View {
         .formStyle(.grouped)
         .scrollDisabled(true)
         .onAppear { customMirror = state.model.download.customMirror }
-    }
-}
-
-/// Code search: its folders and how far along their index is, the editor results open in, and turning it off.
-private struct CodeSettings: View {
-    @Bindable var state: SettingsState
-    @State private var turningOff = false
-    @State private var removing: Engine.RootSummary?
-
-    var body: some View {
-        Form {
-            Section {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(L("Search your code")).font(.system(size: 13, weight: .semibold))
-                    Text(L("Find code by what it does, or by a name in it: type code: in the search panel, as in “code: retry with backoff”. Code has an index of its own, and it never shows up in other searches."))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if state.model.hasCode {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(state.model.codeStatusLine).font(.system(size: 12, weight: .medium))
-                            if let indexing = state.model.status.code.indexing, indexing.total > 0 {
-                                ProgressView(value: Double(indexing.done) / Double(indexing.total)).controlSize(.small)
-                            }
-                        }
-                        Spacer()
-                        Text(bytes(state.codeIndexSize))
-                            .font(.system(size: 11).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            Section {
-                if state.codeSummaries.isEmpty {
-                    Text(L("No code folders yet. Add the folders that hold your projects."))
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(state.codeSummaries) { summary in
-                    FolderStatusRow(summary: summary) { removing = summary }
-                }
-            } header: {
-                Text(L("Code folders"))
-            } footer: {
-                HStack {
-                    Button(action: state.addCodeFolders) {
-                        Label(state.model.hasCode ? L("Add Folders…") : L("Choose Code Folders…"), systemImage: "plus")
-                    }
-                    Spacer()
-                }
-            }
-            if state.model.hasCode {
-                Section {
-                    ForEach(state.model.settings.codeExcluded, id: \.path) { folder in
-                        HStack {
-                            Image(nsImage: NSWorkspace.shared.icon(forFile: folder.path))
-                                .resizable()
-                                .frame(width: 18, height: 18)
-                            Text(tildePath(folder.path)).lineLimit(1).truncationMode(.middle)
-                            Spacer()
-                            Button {
-                                state.app.applyCodeFolders(state.model.settings.codeRoots,
-                                                           excluded: state.model.settings.codeExcluded.filter { $0 != folder })
-                            } label: {
-                                Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help(L("Search this folder's code again"))
-                        }
-                    }
-                    if state.model.settings.codeExcluded.isEmpty {
-                        Text(L("None. What git ignores, vendored and generated code are skipped anyway."))
-                            .foregroundStyle(.secondary)
-                    }
-                } header: {
-                    Text(L("Skip these folders"))
-                } footer: {
-                    HStack {
-                        Button {
-                            state.app.pickFolders(for: NSApp.keyWindow, prompt: L("Skip")) { folders in
-                                guard !folders.isEmpty else { return }
-                                let excluded = state.model.settings.codeExcluded
-                                state.app.applyCodeFolders(state.model.settings.codeRoots,
-                                                           excluded: excluded + folders.filter { !excluded.contains($0) })
-                            }
-                        } label: {
-                            Label(L("Skip a Folder…"), systemImage: "plus")
-                        }
-                        Spacer()
-                    }
-                }
-            }
-            Section {
-                Picker(L("Open code in"), selection: Binding(get: { CodeEditor.chosen(state.model.settings.codeEditor).id },
-                                                          set: { state.app.setCodeEditor($0) })) {
-                    ForEach(CodeEditor.installed) { editor in Text(editor.name).tag(editor.id) }
-                    Text(CodeEditor.defaultApp.name).tag(CodeEditor.defaultApp.id)
-                }
-            } footer: {
-                Text(L("A result opens there at the line that matched. Space shows the whole file in Quick Look."))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-            Section {
-                Text(L("The code index keeps your code's text on this Mac, as the main index keeps your documents'. It skips what git ignores, vendored and generated code, data files, and anything that looks like a key or a password."))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if state.model.hasCode {
-                    HStack {
-                        Spacer()
-                        Button(L("Turn Off Code Search…"), role: .destructive) { turningOff = true }
-                    }
-                }
-            }
-        }
-        .formStyle(.grouped)
-        .scrollDisabled(true)
-        .onChange(of: state.model.status) { state.statusChanged() }
-        .confirmationDialog(L("Turn off code search?"), isPresented: $turningOff) {
-            Button(L("Turn Off"), role: .destructive) {
-                state.app.applyCodeFolders([], excluded: [])
-                Task { await state.refresh() }
-            }
-        } message: {
-            Text(L("The code index (\(bytes(state.codeIndexSize))) is deleted. Turning it on again reads the code again."))
-        }
-        .confirmationDialog(L("Stop searching the code in “\(removing.map { ($0.path as NSString).lastPathComponent } ?? "")”?"),
-                            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
-            Button(L("Remove"), role: .destructive) {
-                guard let removing else { return }
-                state.app.removeCodeFolder(URL(fileURLWithPath: removing.path))
-                Task { await state.refresh() }
-            }
-        } message: {
-            Text(L("Its \(removing?.files.formatted() ?? "") code files leave the code index."))
-        }
     }
 }
 

@@ -1,4 +1,9 @@
 #!/bin/bash
+# LEGACY macOS packaging script for the Tauri shell (`core/shell/`).
+# macOS flagship development has converged onto native Swift `FindexApp` (with native Liquid Glass).
+# For the current flagship macOS build and DMG, use `./core/scripts/package-macos.sh` instead.
+# `core/shell/` remains maintained for Windows and Linux cross-platform builds.
+#
 # Builds Findex.app (Liquid Glass Tauri shell + findex-index + findex-engine helpers)
 # and packages it into an unsigned, unnotarized macOS .dmg installer.
 # Output: build.noindex/release/Findex-<version>-<arch>.dmg

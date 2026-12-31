@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Accelerate)
+import Accelerate
+#endif
 
 private final class ResultBox<T>: @unchecked Sendable {
     var result: Result<T, Error>?
@@ -29,9 +32,21 @@ enum AudioExtractor {
 
     static func rms(_ samples: ArraySlice<Int16>) -> Double {
         guard !samples.isEmpty else { return 0 }
+        #if canImport(Accelerate)
+        return samples.withUnsafeBufferPointer { buf -> Double in
+            guard let base = buf.baseAddress else { return 0 }
+            let n = vDSP_Length(buf.count)
+            var floats = [Float](repeating: 0, count: buf.count)
+            vDSP_vflt16(base, 1, &floats, 1, n)
+            var rmsValue: Float = 0
+            vDSP_rmsqv(floats, 1, &rmsValue, n)
+            return Double(rmsValue) / 32768.0
+        }
+        #else
         var sum = 0.0
         for sample in samples { let value = Double(sample) / 32768; sum += value * value }
         return (sum / Double(samples.count)).squareRoot()
+        #endif
     }
 
     static func writeWAV(_ samples: ArraySlice<Int16>, to url: URL) throws {

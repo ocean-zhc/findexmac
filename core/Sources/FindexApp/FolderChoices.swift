@@ -329,7 +329,7 @@ private struct FolderRow: View {
             .accessibilityLabel(open ? L("Hide the subfolders of \(row.lastPathComponent)")
                                 : L("Show the subfolders of \(row.lastPathComponent)"))
             Checkbox(mark: mark, label: row.lastPathComponent) { choices.toggle(row) }
-            Image(nsImage: NSWorkspace.shared.icon(forFile: row.path))
+            Image(nsImage: IconCache.shared.icon(for: row, isDirectory: true))
                 .resizable()
                 .frame(width: 30, height: 30)
             VStack(alignment: .leading, spacing: 3) {
@@ -399,7 +399,7 @@ private struct SubfolderRow: View {
         let name = (subfolder.folder as NSString).lastPathComponent
         HStack(spacing: 8) {
             Checkbox(mark: on ? .on : .off, label: name) { choices.toggle(subfolder: subfolder.folder) }
-            Image(nsImage: NSWorkspace.shared.icon(forFile: subfolder.folder))
+            Image(nsImage: IconCache.shared.icon(for: URL(fileURLWithPath: subfolder.folder), isDirectory: true))
                 .resizable()
                 .frame(width: 18, height: 18)
             Text(name)

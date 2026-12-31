@@ -22,10 +22,17 @@ final class VoiceController {
     @ObservationIgnored private var pendingStartAfterDownload = false
 
     @ObservationIgnored private var downloadProcess: Process?
-    @ObservationIgnored private var downloadBuffer = Data()
     @ObservationIgnored private var voiceProcess: Process?
     @ObservationIgnored private var voiceInput: FileHandle?
-    @ObservationIgnored private var voiceBuffer = Data()
+    @ObservationIgnored private let parseQueue = DispatchQueue(label: "Findex.voice.parse", qos: .utility)
+    @ObservationIgnored private let parseState = VoiceParseState()
+
+    private nonisolated final class VoiceParseState: @unchecked Sendable {
+        static let maxBufferBytes = 4 << 20
+        var downloadBuffer = Data()
+        var voiceBuffer = Data()
+        var lastLevelTime: ContinuousClock.Instant = .now - .seconds(1)
+    }
 
     init(
         modelsDirectory: URL,
@@ -79,7 +86,8 @@ final class VoiceController {
         asrDownloading = true
         asrVerifying = false
         asrProgress = 0
-        downloadBuffer = Data()
+        let state = parseState
+        parseQueue.async { state.downloadBuffer.removeAll(keepingCapacity: false) }
 
         let (source, customMirror) = modelSourceProvider()
         let process = Process()
@@ -95,9 +103,15 @@ final class VoiceController {
         process.standardError = FileHandle.nullDevice
         out.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil }
-            Task { @MainActor [weak self] in
-                self?.consumeDownloadData(data)
+            if data.isEmpty { handle.readabilityHandler = nil; return }
+            guard let self else { return }
+            let state = self.parseState
+            self.parseQueue.async { [weak self] in
+                let events = Self.drainLines(data, buffer: &state.downloadBuffer)
+                guard !events.isEmpty else { return }
+                Task { @MainActor [weak self] in
+                    for obj in events { self?.handleDownloadEvent(obj) }
+                }
             }
         }
         process.terminationHandler = { [weak self] proc in
@@ -123,44 +137,54 @@ final class VoiceController {
         }
     }
 
-    private func consumeDownloadData(_ data: Data) {
-        guard !data.isEmpty else { return }
-        downloadBuffer.append(data)
-        while let newline = downloadBuffer.firstIndex(of: 0x0A) {
-            let line = downloadBuffer.prefix(upTo: newline)
-            downloadBuffer.removeSubrange(...newline)
-            guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                  let event = obj["event"] as? String else { continue }
-            switch event {
-            case "progress":
-                asrDownloading = true
-                asrVerifying = false
-                if let done = (obj["all_bytes"] as? NSNumber)?.doubleValue,
-                   let total = (obj["all_total"] as? NSNumber)?.doubleValue,
-                   total > 0 {
-                    asrProgress = min(1, done / total)
-                }
-            case "verifying":
-                asrVerifying = true
-            case "done":
-                asrDownloading = false
-                asrVerifying = false
-                asrProgress = 1
-                asrReady = true
-                asrError = nil
-                onModelsReady()
-                if pendingStartAfterDownload, let handler = activeTranscriptHandler {
-                    pendingStartAfterDownload = false
-                    startListening(onTranscript: handler)
-                }
-            case "error":
-                asrDownloading = false
-                asrVerifying = false
-                asrError = (obj["message"] as? String) ?? L("Download failed")
-                pendingStartAfterDownload = false
-            default:
-                break
+    private nonisolated static func drainLines(_ data: Data, buffer: inout Data) -> [[String: Any]] {
+        buffer.append(data)
+        if buffer.count > VoiceParseState.maxBufferBytes {
+            buffer.removeAll(keepingCapacity: false)
+            return []
+        }
+        var events: [[String: Any]] = []
+        while let newline = buffer.firstIndex(of: 0x0A) {
+            let line = buffer.prefix(upTo: newline)
+            buffer.removeSubrange(...newline)
+            if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
+                events.append(obj)
             }
+        }
+        return events
+    }
+
+    private func handleDownloadEvent(_ obj: [String: Any]) {
+        guard let event = obj["event"] as? String else { return }
+        switch event {
+        case "progress":
+            asrDownloading = true
+            asrVerifying = false
+            if let done = (obj["all_bytes"] as? NSNumber)?.doubleValue,
+               let total = (obj["all_total"] as? NSNumber)?.doubleValue,
+               total > 0 {
+                asrProgress = min(1, done / total)
+            }
+        case "verifying":
+            asrVerifying = true
+        case "done":
+            asrDownloading = false
+            asrVerifying = false
+            asrProgress = 1
+            asrReady = true
+            asrError = nil
+            onModelsReady()
+            if pendingStartAfterDownload, let handler = activeTranscriptHandler {
+                pendingStartAfterDownload = false
+                startListening(onTranscript: handler)
+            }
+        case "error":
+            asrDownloading = false
+            asrVerifying = false
+            asrError = (obj["message"] as? String) ?? L("Download failed")
+            pendingStartAfterDownload = false
+        default:
+            break
         }
     }
 
@@ -221,12 +245,34 @@ final class VoiceController {
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        voiceBuffer = Data()
+        let state = parseState
+        parseQueue.async { state.voiceBuffer.removeAll(keepingCapacity: false) }
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil }
-            Task { @MainActor [weak self] in
-                self?.consumeVoiceData(data)
+            if data.isEmpty { handle.readabilityHandler = nil; return }
+            guard let self else { return }
+            let state = self.parseState
+            self.parseQueue.async { [weak self] in
+                let rawEvents = Self.drainLines(data, buffer: &state.voiceBuffer)
+                guard !rawEvents.isEmpty else { return }
+                // Throttle level updates to ≤ 20 Hz (50 ms minimum interval) before crossing to MainActor.
+                let now = ContinuousClock.now
+                var filtered: [[String: Any]] = []
+                filtered.reserveCapacity(rawEvents.count)
+                for obj in rawEvents {
+                    if (obj["event"] as? String) == "level" {
+                        if now - state.lastLevelTime >= .milliseconds(50) {
+                            state.lastLevelTime = now
+                            filtered.append(obj)
+                        }
+                    } else {
+                        filtered.append(obj)
+                    }
+                }
+                guard !filtered.isEmpty else { return }
+                Task { @MainActor [weak self] in
+                    for obj in filtered { self?.handleVoiceEvent(obj) }
+                }
             }
         }
         process.terminationHandler = { [weak self] _ in
@@ -255,42 +301,35 @@ final class VoiceController {
         try? handle.write(contentsOf: data)
     }
 
-    private func consumeVoiceData(_ data: Data) {
-        guard !data.isEmpty else { return }
-        voiceBuffer.append(data)
-        while let newline = voiceBuffer.firstIndex(of: 0x0A) {
-            let line = voiceBuffer.prefix(upTo: newline)
-            voiceBuffer.removeSubrange(...newline)
-            guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                  let event = obj["event"] as? String else { continue }
-            switch event {
-            case "state":
-                let listening = (obj["state"] as? String) == "listening"
-                isListening = listening
-                if !listening { audioLevel = 0 }
-            case "transcript":
-                if let text = obj["text"] as? String {
-                    let isFinal = (obj["final"] as? Bool) ?? false
-                    activeTranscriptHandler?(text, isFinal)
-                }
-            case "level":
-                audioLevel = (obj["rms"] as? NSNumber)?.doubleValue ?? 0
-            case "error":
-                isListening = false
-                audioLevel = 0
-                let code = obj["code"] as? String ?? ""
-                if code == "permission_denied" {
-                    voiceError = L("Microphone access denied. Enable it in System Settings → Privacy & Security → Microphone.")
-                } else if code == "models_missing" {
-                    asrReady = false
-                    pendingStartAfterDownload = true
-                    downloadModels()
-                } else {
-                    voiceError = (obj["message"] as? String) ?? L("Voice input failed")
-                }
-            default:
-                break
+    private func handleVoiceEvent(_ obj: [String: Any]) {
+        guard let event = obj["event"] as? String else { return }
+        switch event {
+        case "state":
+            let listening = (obj["state"] as? String) == "listening"
+            isListening = listening
+            if !listening { audioLevel = 0 }
+        case "transcript":
+            if let text = obj["text"] as? String {
+                let isFinal = (obj["final"] as? Bool) ?? false
+                activeTranscriptHandler?(text, isFinal)
             }
+        case "level":
+            audioLevel = (obj["rms"] as? NSNumber)?.doubleValue ?? 0
+        case "error":
+            isListening = false
+            audioLevel = 0
+            let code = obj["code"] as? String ?? ""
+            if code == "permission_denied" {
+                voiceError = L("Microphone access denied. Enable it in System Settings → Privacy & Security → Microphone.")
+            } else if code == "models_missing" {
+                asrReady = false
+                pendingStartAfterDownload = true
+                downloadModels()
+            } else {
+                voiceError = (obj["message"] as? String) ?? L("Voice input failed")
+            }
+        default:
+            break
         }
     }
 }

@@ -50,6 +50,10 @@ nonisolated struct AppSettings: Sendable {
     var audioTranscription: Bool
     /// Spoken language for microphone voice search ("zh" or "en").
     var voiceLanguage: String
+    /// Appearance mode: follow system, light, or dark.
+    var themeMode: ThemeMode
+    /// Backdrop and chip material: clear Liquid Glass, regular Liquid Glass, or frosted vibrancy.
+    var glassStyle: GlassStyle
 
     static let supportDirectory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Findex")
@@ -88,15 +92,17 @@ nonisolated struct AppSettings: Sendable {
             encoderIdleSeconds: defaults.object(forKey: "encoderIdleSeconds") == nil
                 ? 600 : max(1, defaults.double(forKey: "encoderIdleSeconds")),
             onboarded: defaults.bool(forKey: "onboarded"),
-            codeRoots: folders(defaults, "codeRoots"),
-            codeExcluded: folders(defaults, "codeExcludedFolders"),
+            codeRoots: [],
+            codeExcluded: [],
             codeEditor: defaults.string(forKey: "codeEditor"),
             codeQuietSeconds: defaults.object(forKey: "codeQuietSeconds") == nil
                 ? 60 : max(1, defaults.double(forKey: "codeQuietSeconds")),
             modelSource: defaults.string(forKey: "modelSource").flatMap(ModelDownloadSource.init(rawValue:)) ?? .auto,
             modelMirrorURL: defaults.string(forKey: "modelMirrorURL")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
             audioTranscription: defaults.bool(forKey: "audioTranscription"),
-            voiceLanguage: defaults.string(forKey: "voiceLanguage") ?? (Localization.shared.language == .simplifiedChinese ? "zh" : "en"))
+            voiceLanguage: defaults.string(forKey: "voiceLanguage") ?? (Localization.shared.language == .simplifiedChinese ? "zh" : "en"),
+            themeMode: defaults.string(forKey: "themeMode").flatMap(ThemeMode.init(rawValue:)) ?? .system,
+            glassStyle: defaults.string(forKey: "glassStyle").flatMap(GlassStyle.init(rawValue:)) ?? .liquidClear)
     }
 
     /// A list of folders: a plist array, or paths joined with ":" (the form launch arguments use).
@@ -163,6 +169,14 @@ nonisolated struct AppSettings: Sendable {
 
     static func save(voiceLanguage: String) {
         defaults.set(voiceLanguage == "en" ? "en" : "zh", forKey: "voiceLanguage")
+    }
+
+    static func save(themeMode: ThemeMode) {
+        defaults.set(themeMode.rawValue, forKey: "themeMode")
+    }
+
+    static func save(glassStyle: GlassStyle) {
+        defaults.set(glassStyle.rawValue, forKey: "glassStyle")
     }
 
     /// Expands "~" and resolves symlinks, so crawled paths match the paths FSEvents reports.

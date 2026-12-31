@@ -47,13 +47,22 @@ final class SearchService: @unchecked Sendable {   // its state is guarded by `l
     private var vectorCache: [String: [Float]] = [:]
     private var lastQuery = Date()
     private var warnedAboutSource = false
-    private let lock = NSLock()
+    private let encoderLock = NSLock()
+    private let searcherLock = NSLock()
     private let output = NSLock()
-    /// Renders for previews: two at a time, beside the request loop, each made once per file version.
+    /// Renders for previews: bounded to 2 concurrent jobs without ever blocking `readLine()`.
     private let previews: URL
     private var rendered: [String: String] = [:]
     private let renderLock = NSLock()
-    private let renderSlots = DispatchSemaphore(value: 2)
+    private let renderQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "Findex.searchService.render"
+        q.maxConcurrentOperationCount = 2
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+    private let idleQueue = DispatchQueue(label: "Findex.searchService.idle", qos: .utility)
+    private var idleTimer: DispatchWorkItem?
 
     init(index: URL, roots: [String], skipped: [String], types: Set<String>, codeRoots: [String],
          codeSkipped: [String], idleSeconds: Double) throws {
@@ -83,7 +92,7 @@ final class SearchService: @unchecked Sendable {   // its state is guarded by `l
     }
 
     func serve() -> Int32 {
-        Thread.detachNewThread { [self] in idleWatch() }
+        scheduleIdleCheck()
         while let line = readLine() {
             guard let data = line.data(using: .utf8),
                   let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
@@ -92,32 +101,32 @@ final class SearchService: @unchecked Sendable {   // its state is guarded by `l
             do {
                 guard let op = request["op"] as? String else { throw CLIError("no op") }
                 if op == "quit" {
+                    idleTimer?.cancel()
                     write(["id": id, "ok": true])
-                    lock.withLock { stopEncoder() }
+                    encoderLock.withLock { stopEncoder() }
                     return 0
                 }
                 if op == "render" {
-                    renderSlots.wait()
-                    let request = UncheckedSendable(request)
-                    Thread.detachNewThread { [self] in
-                        defer { renderSlots.signal() }
+                    let req = UncheckedSendable(request)
+                    renderQueue.addOperation { [self] in
                         var reply: [String: Any]
-                        do { reply = try render(request.value) } catch {
+                        do { reply = try render(req.value) } catch {
                             reply = ["ok": false, "error": String("\(error)".prefix(500))]
                         }
-                        reply["id"] = request.value["id"] ?? NSNull()
+                        reply["id"] = req.value["id"] ?? NSNull()
                         write(reply)
                     }
                     continue
                 }
-                reply = try lock.withLock { try handle(op, request) }
+                reply = try handle(op, request)
             } catch {
                 reply = ["ok": false, "error": String("\(error)".prefix(500))]
             }
             reply["id"] = id
             write(reply)
         }
-        lock.withLock { stopEncoder() }
+        idleTimer?.cancel()
+        encoderLock.withLock { stopEncoder() }
         return 0
     }
 
@@ -134,32 +143,36 @@ final class SearchService: @unchecked Sendable {   // its state is guarded by `l
             var vector: [Float]?
             var warning: String?
             if wantMeaning, !text.isEmpty {
-                vector = self.vector(for: text, code: code)
+                vector = encoderLock.withLock { self.vector(for: text, code: code) }
                 // Vectors from another model or runtime must never meet: keyword-only then, and say so once.
-                if vector != nil, let indexed = (code ? codeSearcher : searcher)?.vectorSource,
-                   let source = encoder?.info.vectorSource, indexed != source {
+                if vector != nil,
+                   let indexed = searcherLock.withLock({ (code ? codeSearcher : searcher)?.vectorSource }),
+                   let source = encoderLock.withLock({ encoder?.info.vectorSource }), indexed != source {
                     vector = nil
-                    if !warnedAboutSource {
-                        warning = "meaning search is off: the index was built with \(indexed), the encoder is \(source)"
-                        warnedAboutSource = true
+                    encoderLock.withLock {
+                        if !warnedAboutSource {
+                            warning = "meaning search is off: the index was built with \(indexed), the encoder is \(source)"
+                            warnedAboutSource = true
+                        }
                     }
                 }
             }
             let embedded = Date()
-            let hits: [SearchHit]
-            if code {
-                guard let codeSearcher else { return ["hits": [], "strong": 0, "meaning": false] }
-                hits = try codeSearcher.search(text, queryVector: vector, limit: limit, prefixLast: prefixLast).filter {
-                    FolderSelection.isSearched($0.path, folders: codeRoots, skipped: codeSkipped)
-                        && FileManager.default.fileExists(atPath: $0.path)
-                }
-            } else {
-                hits = try searcher.search(text, queryVector: vector, kinds: kinds, limit: limit, prefixLast: prefixLast)
-                    .filter {
-                        FolderSelection.isSearched($0.path, folders: roots, skipped: skipped)
-                            && !types.contains(($0.path as NSString).pathExtension.lowercased())
+            let hits: [SearchHit] = try searcherLock.withLock {
+                if code {
+                    guard let codeSearcher else { return [] }
+                    return try codeSearcher.search(text, queryVector: vector, limit: limit, prefixLast: prefixLast).filter {
+                        FolderSelection.isSearched($0.path, folders: codeRoots, skipped: codeSkipped)
                             && FileManager.default.fileExists(atPath: $0.path)
                     }
+                } else {
+                    return try searcher.search(text, queryVector: vector, kinds: kinds, limit: limit, prefixLast: prefixLast)
+                        .filter {
+                            FolderSelection.isSearched($0.path, folders: roots, skipped: skipped)
+                                && !types.contains(($0.path as NSString).pathExtension.lowercased())
+                                && FileManager.default.fileExists(atPath: $0.path)
+                        }
+                }
             }
             var reply: [String: Any] = [
                 "hits": hits.map(hitFields), "strong": Searcher.strongCount(hits), "meaning": vector != nil,
@@ -169,59 +182,64 @@ final class SearchService: @unchecked Sendable {   // its state is guarded by `l
             if let warning { reply["warning"] = warning }
             return reply
         case "embed_ahead":
-            _ = vector(for: request["q"] as? String ?? "", code: request["code"] as? Bool ?? false)
+            _ = encoderLock.withLock { vector(for: request["q"] as? String ?? "", code: request["code"] as? Bool ?? false) }
             return ["ok": true]
         case "text":
             guard let segment = (request["segment"] as? NSNumber)?.int64Value else { throw CLIError("which segment?") }
             let code = request["code"] as? Bool ?? false
-            return ["text": try (code ? codeSearcher : searcher)?.text(ofSegment: segment) ?? NSNull()]
+            return ["text": try searcherLock.withLock { try (code ? codeSearcher : searcher)?.text(ofSegment: segment) } ?? NSNull()]
         case "reload":
-            let hadVectors = searcher.vectorsLoaded
-            searcher = try Searcher(store: store, loadVectors: hadVectors)
-            if let codeStore {
-                codeSearcher = try Searcher(store: codeStore, loadVectors: codeSearcher?.vectorsLoaded ?? false)
-            } else {
-                try openCode()
+            return try searcherLock.withLock {
+                try searcher.refreshIncremental()
+                try codeSearcher?.refreshIncremental()
+                if codeSearcher == nil { try openCode() }
+                return ["ok": true, "vectors": searcher.vectorCount, "code_vectors": codeSearcher?.vectorCount ?? 0]
             }
-            return ["ok": true, "vectors": searcher.vectorCount, "code_vectors": codeSearcher?.vectorCount ?? 0]
         case "summaries":
             let code = request["code"] as? Bool ?? false
-            return ["roots": (code ? codeRoots : roots).map { summary(of: $0, in: code ? codeStore : store) }]
+            return searcherLock.withLock {
+                ["roots": (code ? codeRoots : roots).map { summary(of: $0, in: code ? codeStore : store) }]
+            }
         case "folders":
-            if let value = request["roots"] as? [String] { roots = value.map { Arguments.folderURL($0).path } }
-            if let value = request["skipped"] as? [String] { skipped = value.map { Arguments.folderURL($0).path } }
-            if let value = request["types"] as? [String] { types = IndexOptions.extensions(value.joined(separator: ",")) }
-            if let value = request["code_roots"] as? [String] { codeRoots = value.map { Arguments.folderURL($0).path } }
-            if let value = request["code_skipped"] as? [String] { codeSkipped = value.map { Arguments.folderURL($0).path } }
-            if codeRoots.isEmpty {
-                codeSearcher = nil
-                codeStore = nil
-            } else if codeSearcher == nil {
-                try openCode()
-            }
-            return ["ok": true]
-        case "prewarm":
-            lastQuery = Date()
-            _ = runningEncoder()
-            if !searcher.vectorsLoaded { try searcher.reload() }
-            return ["ok": true, "encoder": encoderState, "vectors": searcher.vectorCount]
-        case "status":
-            var reply: [String: Any] = ["encoder": encoderState, "vectors": searcher.vectorsLoaded ? searcher.vectorCount : 0,
-                                        "code_vectors": codeSearcher?.vectorsLoaded == true ? codeSearcher!.vectorCount : 0,
-                                        "index": store.file.path]
-            // What's in the index, as the index helper counts it: a shell knows it before any indexing runs.
-            if let counts = try? store.counts() {
-                var files = 0, searchable = 0, pending = 0
-                for states in counts.byKindAndState.values {
-                    for (state, count) in states {
-                        files += count
-                        if state == "done" || state == "partial" { searchable += count }
-                        if state == "pending" { pending += count }
-                    }
+            return try searcherLock.withLock {
+                if let value = request["roots"] as? [String] { roots = value.map { Arguments.folderURL($0).path } }
+                if let value = request["skipped"] as? [String] { skipped = value.map { Arguments.folderURL($0).path } }
+                if let value = request["types"] as? [String] { types = IndexOptions.extensions(value.joined(separator: ",")) }
+                if let value = request["code_roots"] as? [String] { codeRoots = value.map { Arguments.folderURL($0).path } }
+                if let value = request["code_skipped"] as? [String] { codeSkipped = value.map { Arguments.folderURL($0).path } }
+                if codeRoots.isEmpty {
+                    codeSearcher = nil
+                    codeStore = nil
+                } else if codeSearcher == nil {
+                    try openCode()
                 }
-                reply.merge(["files": files, "searchable": searchable, "pending": pending, "unfinished": counts.unfinished]) { $1 }
+                return ["ok": true]
             }
-            return reply
+        case "prewarm":
+            encoderLock.withLock { lastQuery = Date(); _ = runningEncoder() }
+            return try searcherLock.withLock {
+                if !searcher.vectorsLoaded { try searcher.reload() }
+                return ["ok": true, "encoder": encoderLock.withLock { encoderState }, "vectors": searcher.vectorCount]
+            }
+        case "status":
+            let encState = encoderLock.withLock { encoderState }
+            return searcherLock.withLock {
+                var reply: [String: Any] = ["encoder": encState, "vectors": searcher.vectorsLoaded ? searcher.vectorCount : 0,
+                                            "code_vectors": codeSearcher?.vectorsLoaded == true ? codeSearcher!.vectorCount : 0,
+                                            "index": store.file.path]
+                if let counts = try? store.counts() {
+                    var files = 0, searchable = 0, pending = 0
+                    for states in counts.byKindAndState.values {
+                        for (state, count) in states {
+                            files += count
+                            if state == "done" || state == "partial" { searchable += count }
+                            if state == "pending" { pending += count }
+                        }
+                    }
+                    reply.merge(["files": files, "searchable": searchable, "pending": pending, "unfinished": counts.unfinished]) { $1 }
+                }
+                return reply
+            }
         default:
             throw CLIError("unknown op \(op)")
         }
@@ -329,24 +347,38 @@ final class SearchService: @unchecked Sendable {   // its state is guarded by `l
     /// After `idleSeconds` without a query the model and the vectors go (their memory back to the system); after twice
     /// that, the process goes too: what a Swift process keeps after freeing its big buffers is still tens of MB, and a
     /// shell restarts it on the next request (the first search then pays the start).
-    private func idleWatch() {
-        while true {
-            Thread.sleep(forTimeInterval: 1)
-            lock.withLock {
-                let idle = Date().timeIntervalSince(lastQuery)
-                if idle > 2 * idleSeconds {
-                    write(["event": "exit", "reason": "idle"])
-                    // Not exit(): on Linux it waits for stdin's lock, which the main thread holds in readLine, for ever.
-                    // Events go straight to the file descriptor, so there's nothing to flush.
-                    _exit(0)
-                }
-                guard encoder != nil || searcher.vectorsLoaded, idle > idleSeconds else { return }
-                stopEncoder()
-                searcher.releaseVectors()
-                codeSearcher?.releaseVectors()
-                write(["event": "encoder", "state": "stopped", "reason": "idle"])
+    private func scheduleIdleCheck() {
+        idleTimer?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let idle = self.encoderLock.withLock { Date().timeIntervalSince(self.lastQuery) }
+            if idle > 2 * self.idleSeconds {
+                self.write(["event": "exit", "reason": "idle"])
+                _exit(0)
             }
+            if idle > self.idleSeconds {
+                let hadEncoder = self.encoderLock.withLock { () -> Bool in
+                    let had = self.encoder != nil
+                    if had { self.stopEncoder() }
+                    return had
+                }
+                let hadVectors = self.searcherLock.withLock { () -> Bool in
+                    let had = self.searcher.vectorsLoaded
+                    if had {
+                        self.searcher.releaseVectors()
+                        self.codeSearcher?.releaseVectors()
+                    }
+                    return had
+                }
+                if hadEncoder || hadVectors {
+                    self.write(["event": "encoder", "state": "stopped", "reason": "idle"])
+                }
+            }
+            self.scheduleIdleCheck()
         }
+        idleTimer = item
+        let delay = max(5.0, min(idleSeconds / 4.0, 30.0))
+        idleQueue.asyncAfter(deadline: .now() + delay, execute: item)
     }
 }
 

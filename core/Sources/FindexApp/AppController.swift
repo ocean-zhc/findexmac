@@ -11,6 +11,7 @@ final class AppController {
 
     let model: AppModel
     let engine: Engine
+    let appIndex: AppIndex
     let searchSession: SearchSession
     let download: ModelDownload
     let voice: VoiceController
@@ -18,6 +19,7 @@ final class AppController {
     let updates: Updates
     private let power: PowerPolicy
     private let schedule: IndexSchedule
+    private var appWatcher: FolderWatcher?
     private(set) var panel: SearchPanelController!
     private(set) var searchWindow: SearchWindowController!
     private(set) var settingsWindow: SettingsWindowController!
@@ -67,7 +69,9 @@ final class AppController {
         self.power = power
         self.schedule = schedule
         self.engine = engine
-        searchSession = SearchSession(engine: engine)
+        let appIndex = AppIndex()
+        self.appIndex = appIndex
+        searchSession = SearchSession(engine: engine, appIndex: appIndex)
         updates = Updates(model: model)
     }
 
@@ -101,7 +105,22 @@ final class AppController {
 
         Previews.shared.passage = { [engine] id, code in await engine.text(ofSegment: id, code: code) }
         PreviewPlayback.shared.onPlay = { [weak self] in self?.searchSession.recordRecentSearch() }
-        CodeEditor.current = CodeEditor.chosen(model.settings.codeEditor)
+        let preferredEditor = model.settings.codeEditor
+        Task { _ = await CodeEditor.refreshInstalledAsync(preferredID: preferredEditor) }
+        DispatchQueue.main.async { [weak self] in self?.panel?.prewarm() }
+        let previousAppUpdate = appIndex.onUpdated
+        appIndex.onUpdated = { [weak self] in
+            previousAppUpdate?()
+            guard let self else { return }
+            IconCache.shared.prefetchAppIcons(self.appIndex.entries.map(\.url))
+        }
+        appIndex.start()
+        let appDirs = AppIndex.watchDirectories.filter(AppSettings.isFolder).map(\.path)
+        if !appDirs.isEmpty {
+            appWatcher = FolderWatcher(paths: appDirs, latency: 2.0, queue: .global(qos: .utility)) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.appIndex.reload() }
+            }
+        }
         download.onReady = { [weak self] in self?.engine.modelArrived() }
         voice.onModelsReady = { [weak self] in
             guard let self, self.model.settings.audioTranscription else { return }
@@ -234,6 +253,23 @@ final class AppController {
         }
     }
 
+    func setThemeMode(_ mode: ThemeMode) {
+        guard mode != model.settings.themeMode else { return }
+        AppSettings.save(themeMode: mode)
+        model.settings.themeMode = mode
+        if UserDefaults.standard.string(forKey: "forceAppearance") == nil {
+            NSApp.appearance = mode.nsAppearance
+        }
+        NotificationCenter.default.post(name: .appAppearanceChanged, object: nil)
+    }
+
+    func setGlassStyle(_ style: GlassStyle) {
+        guard style != model.settings.glassStyle else { return }
+        AppSettings.save(glassStyle: style)
+        model.settings.glassStyle = style
+        NotificationCenter.default.post(name: .appAppearanceChanged, object: nil)
+    }
+
     /// "Index only at set hours": on or off, and the hours (kept while it's off).
     func setIndexHours(on: Bool, hours: IndexHours) {
         AppSettings.save(indexHoursOn: on, hours: hours)
@@ -262,12 +298,6 @@ final class AppController {
         guard model.settings.onboarded else { return showOnboarding() }
         showSettings(.folders)
         settingsWindow.addFolders()
-    }
-
-    /// Settings → Code with its folders' sheet open.
-    func chooseCodeFolders() {
-        showSettings(.code)
-        settingsWindow.addCodeFolders()
     }
 
     // MARK: Hotkey
@@ -357,7 +387,7 @@ final class AppController {
             if !open {
                 NSApp.setActivationPolicy(.accessory)
                 if !searchSession.isActive {
-                    Thumbnails.shared.clear()
+                    Thumbnails.shared.scheduleClear(after: 60)
                     Previews.shared.clear()
                 }
             }

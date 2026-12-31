@@ -45,7 +45,7 @@ const MERGE_CAP: usize = 96 << 20;
 /// The bytes of deleted and replaced files stay under 1/DEAD of the index
 /// (see `Content::merge_plan`).
 const DEAD: usize = 16;
-const MAGIC: &[u8; 8] = b"FSCSEG16";
+const MAGIC: &[u8; 8] = b"FSCSEG17";
 /// Docs per front-coded group of paths (see `Segment::path_off`).
 const PATHS: usize = 16;
 /// A list's offset flag while built: it is a bitset over the segment's
@@ -607,47 +607,160 @@ fn content_hash(b: &[u8]) -> u64 {
     mix(mix(s[0] ^ K[1], s[2] ^ K[2]) ^ s[1], s[3] ^ K[0])
 }
 
-/// A file's distinct trigrams and its end-of-file key into `tri`, and the
-/// distinct hashes of its SHORT-byte grams into `short` (both cleared,
-/// unordered). One pass, with no branch on whether a gram is new. `seen` is
-/// two 2 MiB bitsets, all zero on entry and exit.
-fn index_grams(buf: &[u8], seen: &mut [u64], tri: &mut Vec<u32>, short: &mut Vec<u32>) {
+/// 24-bit key for a single 3/4-byte UTF-8 character (`>= 0xE0` lead byte, e.g. CJK).
+/// Lives in `0x0100_0000..=0x01FF_FFFF` (disjoint from byte trigrams and `symbol_key`).
+#[inline]
+fn cjk_unigram_key(cp: u32) -> u32 {
+    0x0100_0000 | (cp & 0xFF_FFFF)
+}
+
+/// 24-bit hash key for an adjacent pair of 3/4-byte UTF-8 characters.
+/// Lives in `0x0200_0000..=0x02FF_FFFF` (disjoint from byte trigrams, unigrams, and `symbol_key`).
+#[inline]
+fn cjk_bigram_key(a: u32, b: u32) -> u32 {
+    let mixed = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA6B);
+    let h = (mixed ^ (mixed >> 15)).wrapping_mul(0xC2B2_AE35);
+    0x0200_0000 | ((h ^ (h >> 16)) & 0xFF_FFFF)
+}
+
+/// Decode a 3- or 4-byte UTF-8 scalar starting at `s[i]`, returning `(codepoint, width)`.
+#[inline]
+fn decode_utf8_mb34(s: &[u8], i: usize) -> Option<(u32, usize)> {
+    let b0 = *s.get(i)?;
+    if b0 >= 0xF0 {
+        let w = 4;
+        let sub = s.get(i..i + w)?;
+        let ch = std::str::from_utf8(sub).ok()?.chars().next()?;
+        Some((ch as u32, w))
+    } else if b0 >= 0xE0 {
+        let w = 3;
+        let sub = s.get(i..i + w)?;
+        let ch = std::str::from_utf8(sub).ok()?.chars().next()?;
+        Some((ch as u32, w))
+    } else {
+        None
+    }
+}
+
+/// A file's distinct trigrams and its end-of-file key into `tri`, distinct
+/// hashes of its SHORT-byte grams into `short`, and distinct CJK character
+/// unigram/bigram keys into `cjk_keys` (all cleared on entry, unordered).
+/// Skips useless cross-character UTF-8 byte trigrams on 3/4-byte scalars so
+/// Chinese documents shrink by 50–70% and support exact 1- and 2-char lookups.
+fn index_grams(buf: &[u8], seen: &mut [u64], tri: &mut Vec<u32>, short: &mut Vec<u32>, cjk_keys: &mut Vec<u32>) {
     tri.clear();
     short.clear();
+    cjk_keys.clear();
     let n = buf.len();
     if n < 2 {
         return;
     }
     let (st, ss) = seen.split_at_mut(1 << 18);
-    // Its last two bytes and a 0: so a two-byte search finds them too.
-    let eof = (fold(buf[n - 2]) as u32) << 16 | (fold(buf[n - 1]) as u32) << 8;
-    st[(eof >> 6) as usize] |= 1 << (eof & 63);
-    tri.push(eof);
-    let (mut nt, mut ns) = (1, 0);
-    // A gram's hash into `out` at `k`, which moves past it if it is whole
-    // and new.
+    let mut nt = 0usize;
+    let mut ns = 0usize;
     let add = |seen: &mut [u64], out: &mut [u32], k: &mut usize, h: u32, whole: bool| {
         let (w, bit) = ((h >> 6) as usize, 1u64 << (h & 63));
         out[*k] = h;
         *k += (whole & (seen[w] & bit == 0)) as usize;
         seen[w] |= bit & 0u64.wrapping_sub(whole as u64);
     };
-    let mut g = (fold(buf[0]) as u64) << 8 | fold(buf[1]) as u64;
-    // A chunk at a time, with room for each of its grams to be new: the
-    // arrays grow with a big file's distinct grams, not with its size.
-    const CHUNK: usize = 1 << 20;
-    for (c, part) in buf[2..].chunks(CHUNK).enumerate() {
-        tri.resize(nt + part.len(), 0);
-        short.resize(ns + part.len(), 0);
-        for (j, &b) in part.iter().enumerate() {
-            let i = 2 + c * CHUNK + j;
-            g = g << 8 | fold(b) as u64;
-            add(st, tri, &mut nt, (g & 0xFF_FFFF) as u32, true);
-            add(ss, short, &mut ns, gram_hash(g & ((1 << (8 * SHORT)) - 1)), i + 1 >= SHORT);
+    let has_mb34 = buf.iter().any(|&b| b >= 0xE0);
+    if !has_mb34 {
+        // Original zero-branch fast path for pure ASCII / 2-byte UTF-8 files.
+        let eof = (fold(buf[n - 2]) as u32) << 16 | (fold(buf[n - 1]) as u32) << 8;
+        st[(eof >> 6) as usize] |= 1 << (eof & 63);
+        tri.push(eof);
+        nt = 1;
+        let mut g = (fold(buf[0]) as u64) << 8 | fold(buf[1]) as u64;
+        const CHUNK: usize = 1 << 20;
+        for (c, part) in buf[2..].chunks(CHUNK).enumerate() {
+            tri.resize(nt + part.len(), 0);
+            short.resize(ns + part.len(), 0);
+            for (j, &b) in part.iter().enumerate() {
+                let i = 2 + c * CHUNK + j;
+                g = g << 8 | fold(b) as u64;
+                add(st, tri, &mut nt, (g & 0xFF_FFFF) as u32, true);
+                add(ss, short, &mut ns, gram_hash(g & ((1 << (8 * SHORT)) - 1)), i + 1 >= SHORT);
+            }
         }
+        tri.truncate(nt);
+        short.truncate(ns);
+        for (seen, out) in [(st, &*tri), (ss, &*short)] {
+            for &h in out {
+                seen[(h >> 6) as usize] = 0;
+            }
+        }
+        return;
+    }
+
+    // Mixed / CJK path: byte trigrams inside non-mb34 runs; unigram + bigram keys for mb34 chars.
+    let mut i = 0;
+    let mut prev_cp: Option<u32> = None;
+    let mut run_start = 0;
+    let flush_run = |slice: &[u8], st: &mut [u64], ss: &mut [u64], tri: &mut Vec<u32>, short: &mut Vec<u32>, nt: &mut usize, ns: &mut usize| {
+        if slice.len() >= 2 {
+            let eof = (fold(slice[slice.len() - 2]) as u32) << 16 | (fold(slice[slice.len() - 1]) as u32) << 8;
+            if st[(eof >> 6) as usize] & (1 << (eof & 63)) == 0 {
+                st[(eof >> 6) as usize] |= 1 << (eof & 63);
+                tri.resize(*nt + 1, 0);
+                tri[*nt] = eof;
+                *nt += 1;
+            }
+        }
+        if slice.len() >= 3 {
+            tri.resize(*nt + slice.len() - 2, 0);
+            let mut g = (fold(slice[0]) as u64) << 8 | fold(slice[1]) as u64;
+            let short_add = slice.len().saturating_sub(SHORT - 1);
+            short.resize(*ns + short_add, 0);
+            for (j, &b) in slice[2..].iter().enumerate() {
+                g = g << 8 | fold(b) as u64;
+                let t = (g & 0xFF_FFFF) as u32;
+                let (w, bit) = ((t >> 6) as usize, 1u64 << (t & 63));
+                if st[w] & bit == 0 {
+                    st[w] |= bit;
+                    tri[*nt] = t;
+                    *nt += 1;
+                }
+                if j + 3 >= SHORT {
+                    let h = gram_hash(g & ((1 << (8 * SHORT)) - 1));
+                    let (sw, sbit) = ((h >> 6) as usize, 1u64 << (h & 63));
+                    if ss[sw] & sbit == 0 {
+                        ss[sw] |= sbit;
+                        short[*ns] = h;
+                        *ns += 1;
+                    }
+                }
+            }
+        }
+    };
+    while i < n {
+        if buf[i] >= 0xE0
+            && let Some((cp, width)) = decode_utf8_mb34(buf, i)
+        {
+            if i > run_start {
+                flush_run(&buf[run_start..i], st, ss, tri, short, &mut nt, &mut ns);
+            }
+            cjk_keys.push(cjk_unigram_key(cp));
+            if let Some(p) = prev_cp {
+                cjk_keys.push(cjk_bigram_key(p, cp));
+            }
+            prev_cp = Some(cp);
+            i += width;
+            run_start = i;
+        } else {
+            prev_cp = None;
+            i += 1;
+        }
+    }
+    if run_start < n {
+        flush_run(&buf[run_start..n], st, ss, tri, short, &mut nt, &mut ns);
     }
     tri.truncate(nt);
     short.truncate(ns);
+    if !cjk_keys.is_empty() {
+        cjk_keys.sort_unstable();
+        cjk_keys.dedup();
+    }
     for (seen, out) in [(st, &*tri), (ss, &*short)] {
         for &h in out {
             seen[(h >> 6) as usize] = 0;
@@ -989,8 +1102,8 @@ pub fn build_segment(dir: &Path, id: u64, docs: &Docs, range: std::ops::Range<us
     }
     let splits: Vec<Split> = (runs.into_par_iter())
         .map(|run| {
-            let (mut seen, mut buf, mut short, mut tri) =
-                scratch.lock().unwrap().pop().unwrap_or_else(|| (vec![0u64; 2 << 18], Vec::new(), Vec::new(), Vec::new()));
+            let (mut seen, mut buf, mut short, mut tri, mut cjk_keys) =
+                scratch.lock().unwrap().pop().unwrap_or_else(|| (vec![0u64; 2 << 18], Vec::new(), Vec::new(), Vec::new(), Vec::new()));
             let mut sp = Split { pairs: vec![Vec::new(); 256], syms: Vec::new(), blooms: Vec::new(), docs: Vec::new(), contents: Vec::new() };
             let mut ahead = std::collections::VecDeque::new();
             for i in run.clone() {
@@ -1019,10 +1132,11 @@ pub fn build_segment(dir: &Path, id: u64, docs: &Docs, range: std::ops::Range<us
                             };
                             if first {
                                 let (sym, bl) = (sp.syms.len(), sp.blooms.len());
-                                index_grams(&buf, &mut seen, &mut tri, &mut short);
+                                index_grams(&buf, &mut seen, &mut tri, &mut short, &mut cjk_keys);
                                 for &t in &tri {
                                     sp.pairs[(t >> 16) as usize].push((t as u64) << 32 | k as u64);
                                 }
+                                sp.syms.extend_from_slice(&cjk_keys);
                                 symbols(&buf, &mut sp.syms);
                                 bloom(&short, 3, &mut sp.blooms);
                                 let bloom = bl..sp.blooms.len();
@@ -1038,10 +1152,10 @@ pub fn build_segment(dir: &Path, id: u64, docs: &Docs, range: std::ops::Range<us
             if buf.capacity() > 4 << 20 {
                 buf = Vec::new();
             }
-            for v in [&mut short, &mut tri].into_iter().filter(|v| v.capacity() > 1 << 20) {
+            for v in [&mut short, &mut tri, &mut cjk_keys].into_iter().filter(|v| v.capacity() > 1 << 20) {
                 *v = Vec::new();
             }
-            scratch.lock().unwrap().push((seen, buf, short, tri));
+            scratch.lock().unwrap().push((seen, buf, short, tri, cjk_keys));
             sp
         })
         .collect();
@@ -1325,7 +1439,8 @@ fn write_segment(dir: &Path, id: u64, docs: &[DocMeta<'_>], own: &[ContentMeta<'
             at = off[k] + sec.len();
         }
         f.write_all(&vec![0u8; ((at + 63) & !63) - at])?;
-        f.flush()
+        f.flush()?;
+        f.get_ref().sync_data()
     };
     write().ok()?;
     std::fs::rename(&tmp, &p).ok()?;
@@ -2089,6 +2204,22 @@ fn content_of(gids: &[(u32, u32, u32, u32)], g: u32) -> Option<(usize, u32)> {
 }
 
 impl Content {
+    /// An empty placeholder so `Engine::start` can bind the Unix socket immediately
+    /// while segments load on a background thread.
+    pub fn empty(dir: PathBuf) -> Content {
+        Content {
+            dir,
+            segs: Vec::new(),
+            next_id: 1,
+            gids: Vec::new(),
+            base: Vec::new(),
+            blocks: Vec::new(),
+            copies: Vec::new(),
+            users: Vec::new(),
+            sources: Vec::new(),
+        }
+    }
+
     /// Open the segments the manifest lists, without touching anything: the
     /// view of an engine that follows another process's index.
     pub fn open_shared(dir: PathBuf) -> Content {
@@ -2431,9 +2562,9 @@ impl Content {
         }
     }
 
-    /// Candidate docs for a pattern, filtered by the name query: in groups
-    /// (each with its `FIRST` best in front), and how many in all.
-    fn candidates<'c>(&'c self, plan: &TQ, filt: &Query) -> Found {
+    /// Candidate docs for a pattern, filtered by the name query and bloom `probes`
+    /// (applied at content granularity before expanding duplicate-doc holders).
+    fn candidates<'c>(&'c self, plan: &TQ, filt: &Query, probes: &Probes) -> Found {
         // A scope narrows each segment to its paths under it (a run in path
         // order) and the doc range holding those; None: no live doc there
         // under it. A range holding only those needs no path checked.
@@ -2621,7 +2752,14 @@ impl Content {
                 },
             };
             match sel {
-                Ok(sel) => give(a, sel, top),
+                Ok(mut sel) => {
+                    if !probes.short.is_empty() {
+                        sel.retain(|&c| s.may_contain(c, probes));
+                    }
+                    if !sel.is_empty() {
+                        give(a, sel, top);
+                    }
+                }
                 Err((bits, k)) => {
                     let max_gid = self.gids.last().map_or(0, |r| r.0 + r.1) as usize;
                     let dense = dense.get_or_init(|| (0..max_gid.div_ceil(64)).map(|_| Default::default()).collect());
@@ -2734,11 +2872,10 @@ impl Content {
     /// `search`, reading `fresh` first: files the index may not hold as
     /// they are now (see `Dirty`), newest first.
     pub fn search_with(&self, g: &Grep, filt: &Query, fresh: &[Vec<u8>]) -> GrepResult {
-        let Found { mut per, total, dense } = self.candidates(&g.plan(), filt);
-        // A candidate whose content's bloom filter lacks one of the pattern's
-        // grams can't match: skip it without opening the file. (A fresh one
-        // was read already.)
         let probes = g.probes();
+        let Found { mut per, total, dense } = self.candidates(&g.plan(), filt, &probes);
+        // For bulk/dense segments that were not filtered per-content during
+        // `candidates()`, verify the bloom filter before opening the file.
         let read: std::collections::HashSet<&[u8]> = fresh.iter().map(Vec::as_slice).collect();
         let path = |&(_, si, d): &Ranked| {
             let s = &self.segs[si as usize];
@@ -3095,6 +3232,7 @@ struct Lanes {
     next: std::sync::atomic::AtomicUsize,
     done: std::sync::atomic::AtomicUsize,
     panicked: std::sync::atomic::AtomicBool,
+    finished: (std::sync::Mutex<bool>, std::sync::Condvar),
     /// The search's job, its lifetime erased: it is only run for a lane
     /// claimed below `n`, and `run_lanes` returns after all of those end.
     job: *const (dyn Fn() + Sync),
@@ -3112,40 +3250,54 @@ impl Lanes {
             if std::panic::catch_unwind(job).is_err() {
                 self.panicked.store(true, Relaxed);
             }
-            self.done.fetch_add(1, Release);
+            if self.done.fetch_add(1, AcqRel) + 1 == self.n {
+                let (m, cv) = &self.finished;
+                let mut done = m.lock().unwrap();
+                *done = true;
+                cv.notify_all();
+            }
         }
     }
 }
 
-/// Threads that help searches: the latest search's lanes, and a bell.
+/// Threads that help searches: a FIFO queue so concurrent greps never
+/// overwrite and starve each other, waking via `Condvar` with zero busy-spin.
 struct Helpers {
-    latest: std::sync::Mutex<(u64, Option<std::sync::Arc<Lanes>>)>,
+    queue: std::sync::Mutex<std::collections::VecDeque<std::sync::Arc<Lanes>>>,
     bell: std::sync::Condvar,
 }
 
 fn helpers() -> &'static Helpers {
     static H: std::sync::OnceLock<&'static Helpers> = std::sync::OnceLock::new();
     H.get_or_init(|| {
-        let h: &'static Helpers = Box::leak(Box::new(Helpers { latest: Default::default(), bell: Default::default() }));
+        let h: &'static Helpers = Box::leak(Box::new(Helpers { queue: Default::default(), bell: Default::default() }));
         let n = std::thread::available_parallelism().map_or(1, |n| n.get()).max(SCAN_READERS);
         for i in 1..n {
             let spawned = std::thread::Builder::new().name(format!("findex-index-help-{i}")).spawn(move || {
                 // Someone is waiting: keep off the slow cores and out of the
                 // throttled IO tiers, and never download iCloud placeholders.
                 unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0) };
+                crate::alloc::keep_on_this_thread();
                 crate::no_materialize();
-                let mut seen = 0;
                 loop {
                     let lanes = {
-                        let mut g = h.latest.lock().unwrap();
-                        while g.0 == seen {
-                            g = h.bell.wait(g).unwrap();
+                        let mut q = h.queue.lock().unwrap();
+                        while q.is_empty() {
+                            q = h.bell.wait(q).unwrap();
                         }
-                        seen = g.0;
-                        g.1.clone()
+                        // Peek if multiple lanes remain so all idle helpers join the job.
+                        let front = q.front().cloned();
+                        if let Some(ref l) = front
+                            && l.next.load(std::sync::atomic::Ordering::Relaxed) + 1 >= l.n
+                        {
+                            q.pop_front();
+                        }
+                        front
                     };
                     if let Some(l) = lanes {
                         l.work();
+                        let mut q = h.queue.lock().unwrap();
+                        q.retain(|item| item.next.load(std::sync::atomic::Ordering::Relaxed) < item.n);
                     }
                 }
             });
@@ -3157,10 +3309,8 @@ fn helpers() -> &'static Helpers {
     })
 }
 
-/// Run `job` on `n` lanes at once, this thread taking lanes too, and return
-/// when all are done. A lane goes to whichever thread claims it first, so
-/// this never waits on a helper still waking up (~0.1 ms when they sleep):
-/// one that wakes late finds no lane left.
+/// Run `job` on `n` lanes at once, this thread taking lanes too, and wait via
+/// `Condvar` (zero P-core busy-spin) until all claimed lanes finish.
 fn run_lanes(n: usize, job: &(dyn Fn() + Sync)) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
     if n <= 1 {
@@ -3170,18 +3320,25 @@ fn run_lanes(n: usize, job: &(dyn Fn() + Sync)) {
     let job: *const (dyn Fn() + Sync + '_) = job;
     // Safety: see `Lanes::job`; the wait below is what makes it hold.
     let job: *const (dyn Fn() + Sync + 'static) = unsafe { std::mem::transmute(job) };
-    let lanes = std::sync::Arc::new(Lanes { n, next: AtomicUsize::new(0), done: AtomicUsize::new(0), panicked: AtomicBool::new(false), job });
+    let lanes = std::sync::Arc::new(Lanes {
+        n,
+        next: AtomicUsize::new(0),
+        done: AtomicUsize::new(0),
+        panicked: AtomicBool::new(false),
+        finished: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        job,
+    });
     {
-        let mut g = h.latest.lock().unwrap();
-        g.0 += 1;
-        g.1 = Some(lanes.clone());
+        let mut q = h.queue.lock().unwrap();
+        q.push_back(lanes.clone());
     }
     for _ in 1..n {
         h.bell.notify_one();
     }
     lanes.work();
-    while lanes.done.load(Acquire) < n {
-        std::thread::yield_now();
+    if lanes.done.load(Acquire) < n {
+        let (m, cv) = &lanes.finished;
+        let _g = cv.wait_while(m.lock().unwrap(), |done| !*done).unwrap();
     }
     assert!(!lanes.panicked.load(Relaxed), "a search lane panicked");
 }
@@ -3441,17 +3598,22 @@ impl Grep {
         self.re.get_or_init(|| self.build().expect("literal regex"))
     }
 
-    /// Hashes of the grams every match holds (see `SHORT`).
+    /// Hashes of the grams every match holds (see `SHORT`). Skip non-ASCII
+    /// patterns when case-insensitive or containing 3/4-byte CJK scalars
+    /// (which use unigram/bigram posting keys instead of 5-byte rolling grams).
     fn probes(&self) -> Probes {
-        // (A non-ASCII letter's other case may be other bytes.)
+        if self.mode == GrepMode::Regex || self.pattern.as_bytes().iter().any(|&b| b >= 0xE0) {
+            return Probes { short: Vec::new() };
+        }
         let cased = self.case_insensitive && cased(&self.pattern);
         let grams = |n: usize| {
-            let mut out: Vec<u32> = if self.mode == GrepMode::Regex {
-                Vec::new()
-            } else {
-                let grams = self.pattern.as_bytes().windows(n).filter(|w| !cased || w.is_ascii());
-                grams.map(|w| gram_hash(w.iter().fold(0, |g, &b| g << 8 | fold(b) as u64))).collect()
-            };
+            let mut out: Vec<u32> = self
+                .pattern
+                .as_bytes()
+                .windows(n)
+                .filter(|w| !cased || w.is_ascii())
+                .map(|w| gram_hash(w.iter().fold(0, |g, &b| g << 8 | fold(b) as u64)))
+                .collect();
             out.sort_unstable();
             out.dedup();
             out
@@ -4010,10 +4172,50 @@ fn ascii_only(q: TQ) -> TQ {
 }
 
 fn literal_plan(s: &[u8]) -> TQ {
-    match s {
-        [] | [_] => TQ::All,
-        &[a, b] => TQ::Pair((fold(a) as u32) << 16 | (fold(b) as u32) << 8),
-        _ => TQ::And(trigrams_small(s).into_iter().map(TQ::Tri).collect()),
+    if !s.iter().any(|&b| b >= 0xE0) {
+        return match s {
+            [] | [_] => TQ::All,
+            &[a, b] => TQ::Pair((fold(a) as u32) << 16 | (fold(b) as u32) << 8),
+            _ => TQ::And(trigrams_small(s).into_iter().map(TQ::Tri).collect()),
+        };
+    }
+    let mut parts: Vec<u32> = Vec::new();
+    let mut i = 0;
+    let mut prev_cp: Option<u32> = None;
+    let mut run_start = 0;
+    let push_run = |slice: &[u8], parts: &mut Vec<u32>| {
+        if slice.len() >= 3 {
+            parts.extend(trigrams_small(slice));
+        }
+    };
+    while i < s.len() {
+        if s[i] >= 0xE0
+            && let Some((cp, width)) = decode_utf8_mb34(s, i)
+        {
+            if i > run_start {
+                push_run(&s[run_start..i], &mut parts);
+            }
+            parts.push(cjk_unigram_key(cp));
+            if let Some(p) = prev_cp {
+                parts.push(cjk_bigram_key(p, cp));
+            }
+            prev_cp = Some(cp);
+            i += width;
+            run_start = i;
+        } else {
+            prev_cp = None;
+            i += 1;
+        }
+    }
+    if run_start < s.len() {
+        push_run(&s[run_start..], &mut parts);
+    }
+    parts.sort_unstable();
+    parts.dedup();
+    match parts.len() {
+        0 => TQ::All,
+        1 => TQ::Tri(parts[0]),
+        _ => TQ::And(parts.into_iter().map(TQ::Tri).collect()),
     }
 }
 
@@ -4413,8 +4615,16 @@ fn eval(s: &Segment, q: &TQ, docs: std::ops::Range<u32>) -> Option<Vec<u32>> {
             for (_, l) in lists {
                 match l {
                     List::Bits(b) => {
-                        for (w, c) in bits.iter_mut().zip(b.chunks(8)) {
-                            *w |= c.iter().rev().fold(0, |x, &y| x << 8 | y as u64);
+                        for (w, c) in bits.iter_mut().zip(b.chunks_exact(8)) {
+                            *w |= u64::from_le_bytes(c.try_into().unwrap());
+                        }
+                        let rem = b.chunks_exact(8).remainder();
+                        if !rem.is_empty()
+                            && let Some(w) = bits.get_mut(b.len() / 8)
+                        {
+                            let mut buf = [0u8; 8];
+                            buf[..rem.len()].copy_from_slice(rem);
+                            *w |= u64::from_le_bytes(buf);
                         }
                     }
                     List::Ic(ic) => {
@@ -4699,9 +4909,7 @@ fn open_gated(path: &[u8], at: &std::sync::atomic::AtomicUsize) -> Option<(std::
     use std::sync::atomic::Ordering::*;
     while at.fetch_add(1, Acquire) >= OPENING {
         at.fetch_sub(1, Relaxed);
-        while at.load(Relaxed) >= OPENING {
-            std::hint::spin_loop();
-        }
+        std::thread::yield_now();
     }
     let f = open_sized(path);
     at.fetch_sub(1, Release);
@@ -4881,5 +5089,69 @@ mod tests {
         let seg = Segment::load(&d, 1);
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(seg.unwrap().live_docs, 0);
+    }
+
+    /// CJK content indexing skips cross-byte trigrams and supports exact 1- and 2-char queries.
+    #[test]
+    fn cjk_unigram_bigram_content_search() {
+        let d = std::env::temp_dir().join(format!("findex-index-cjk-content-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let mut docs = Docs::default();
+        for (name, text) in [
+            ("zh.txt", "这是一个本地文件搜索引擎测试文档，支持语义检索。\n"),
+            ("other.txt", "上海市黄浦区外滩风景记录。\n"),
+        ] {
+            let p = d.join(name);
+            std::fs::write(&p, text).unwrap();
+            docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
+        }
+        docs.sort();
+        let mut c = Content::open(d.join("idx"));
+        let id = c.alloc_id();
+        c.push(build_segment(&c.dir, id, &docs, 0..docs.len()).unwrap());
+        let mut g = Grep::new("语义检索", GrepMode::Literal).unwrap();
+        g.budget = None;
+        let r = c.search(&g, &Query::parse("", "/h").unwrap());
+        let files: Vec<_> = r.files.iter().map(|f| String::from_utf8_lossy(&f.path).to_string()).collect();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].ends_with("zh.txt"));
+
+        let mut g_single = Grep::new("滩", GrepMode::Literal).unwrap();
+        g_single.budget = None;
+        let r_single = c.search(&g_single, &Query::parse("", "/h").unwrap());
+        assert_eq!(r_single.files.len(), 1);
+        assert!(String::from_utf8_lossy(&r_single.files[0].path).ends_with("other.txt"));
+
+        // Verify no cross-character byte trigrams (< 1 << 24) pollute pure Chinese text.
+        let mut seen = vec![0u64; 2 << 18];
+        let (mut tri, mut short, mut cjk) = (Vec::new(), Vec::new(), Vec::new());
+        index_grams("语义检索".as_bytes(), &mut seen, &mut tri, &mut short, &mut cjk);
+        assert!(tri.is_empty());
+        assert_eq!(cjk.len(), 4 + 3); // 4 unigrams + 3 adjacent bigrams
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Concurrent `run_lanes` callers must all finish without starving or overwriting each other.
+    #[test]
+    fn concurrent_run_lanes_completes_all() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let done = std::sync::Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let done = done.clone();
+                s.spawn(move || {
+                    let count = AtomicUsize::new(0);
+                    run_lanes(4, &|| {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        count.fetch_add(1, Relaxed);
+                    });
+                    assert_eq!(count.load(Relaxed), 4);
+                    done.fetch_add(1, Relaxed);
+                });
+            }
+        });
+        assert_eq!(done.load(Relaxed), 4);
     }
 }

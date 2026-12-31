@@ -100,12 +100,16 @@ import Testing
     @Test func halfVectorsConvertBackExactly() throws {
         let vector = (0..<Vectors.dimension).map { Float(sin(Double($0) * 0.37)) * 0.05 }
         let storage = try #require(VectorStorage(rows: 2))
-        Vectors.half(vector).copyBytes(to: UnsafeMutableRawBufferPointer(start: storage.halves + Vectors.dimension,
+        let row1 = try #require(storage.writableRow(1))
+        Vectors.half(vector).copyBytes(to: UnsafeMutableRawBufferPointer(start: row1,
                                                                          count: Vectors.dimension * 2))
-        Vectors.floats(fromHalf: storage.halves, count: Vectors.dimension * 2, to: storage.block)
-        let back = Array(UnsafeBufferPointer(start: storage.block + Vectors.dimension, count: Vectors.dimension))
+        var block = [Float](repeating: -1, count: Vectors.dimension * 2)
+        block.withUnsafeMutableBufferPointer { dst in
+            Vectors.floats(fromHalf: storage.halves, count: Vectors.dimension * 2, to: dst.baseAddress!)
+        }
+        let back = Array(block[Vectors.dimension..<(Vectors.dimension * 2)])
         #expect(back == vector.map { Float(Float16($0)) })
-        #expect(storage.block[0] == 0)   // fresh mmap'd memory is zeroed, and row 0 was left alone
+        #expect(block[0] == 0)   // fresh mmap'd memory is zeroed, and row 0 was left alone
     }
 
     @Test func meaningTakesOutEachModalitysLevelOnOneScale() {

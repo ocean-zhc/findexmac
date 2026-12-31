@@ -266,3 +266,12 @@
 "Microphone access denied. Enable it in System Settings → Privacy & Security → Microphone." = "Microphone access denied. Enable it in System Settings → Privacy & Security → Microphone.";
 "Voice input failed" = "Voice input failed";
 "Matches what's said at %@" = "Matches what's said at %@";
+"Appearance" = "Appearance";
+"Theme" = "Theme";
+"Follow System" = "Follow System";
+"Light" = "Light";
+"Dark" = "Dark";
+"Glass Style" = "Glass Style";
+"Liquid Glass (Clear)" = "Liquid Glass (Clear)";
+"Liquid Glass (Regular)" = "Liquid Glass (Regular)";
+"Frosted" = "Frosted";

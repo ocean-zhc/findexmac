@@ -4,21 +4,34 @@ import SwiftUI
 
 struct SearchPanelView: View {
     @Bindable var controller: SearchPanelController
+    @State private var glassStyle: GlassStyle
+
+    init(controller: SearchPanelController) {
+        self.controller = controller
+        _glassStyle = State(initialValue: controller.model.settings.glassStyle)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             header
             if controller.isExpanded {
-                Divider()
+                Divider().opacity(glassStyle == .frosted ? 1 : 0.45)
                 content.frame(maxHeight: .infinity)
-                Divider()
+                Divider().opacity(glassStyle == .frosted ? 1 : 0.45)
                 footer
             }
         }
         .frame(width: SearchPanelController.width)
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(Color(nsColor: .windowBackgroundColor).opacity(0.75))
+        .background(glassStyle == .frosted ? Color(nsColor: .windowBackgroundColor).opacity(0.62) : Color.clear)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.white.opacity(glassStyle == .frosted ? 0.14 : 0.24), lineWidth: 0.75)
+        )
+        .onReceive(NotificationCenter.default.publisher(for: .appAppearanceChanged)) { _ in
+            glassStyle = controller.model.settings.glassStyle
+        }
     }
 
     private var header: some View {
@@ -31,15 +44,22 @@ struct SearchPanelView: View {
                 controller.field = $0
             }
             if controller.session.searching { ProgressView().controlSize(.small) }
-            VoiceSearchControls(voice: controller.voice) { text, _ in
-                controller.query = text
+            FindexGlassContainer(spacing: 6) {
+                HStack(spacing: 6) {
+                    VoiceSearchControls(voice: controller.voice, glassStyle: glassStyle) { text, _ in
+                        controller.query = text
+                    }
+                    Button { controller.openInWindow() } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .frame(width: 26, height: 26)
+                            .findexGlass(shape: Circle(), interactive: true, style: glassStyle)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("Open them in the Findex window (⌘O shows everything)"))
+                    .accessibilityLabel(L("Open Findex"))
+                }
             }
-            Button { controller.openInWindow() } label: {
-                Image(systemName: "arrow.up.left.and.arrow.down.right")
-            }
-            .buttonStyle(.plain)
-            .help(L("Open them in the Findex window (⌘O shows everything)"))
-            .accessibilityLabel(L("Open Findex"))
         }
         .padding(.horizontal, 18)
         .frame(height: SearchPanelController.fieldHeight)
@@ -47,6 +67,22 @@ struct SearchPanelView: View {
 
     @ViewBuilder private var content: some View {
         VStack(spacing: 0) {
+            if !controller.session.appResults.isEmpty {
+                AppLauncherStripView(
+                    apps: controller.session.appResults,
+                    selectedID: controller.session.selectedAppID,
+                    glassStyle: glassStyle,
+                    onSelect: { controller.session.selectApp($0) },
+                    onOpen: { controller.session.openApp($0); controller.hide() },
+                    onReveal: { controller.session.revealApp($0); controller.hide() },
+                    onCopy: { app, pathOnly in
+                        controller.session.copyApp(app, pathOnly: pathOnly, to: controller.pasteboard)
+                    }
+                )
+                if !controller.results.isEmpty || controller.session.searching {
+                    Divider().opacity(glassStyle == .frosted ? 1 : 0.45)
+                }
+            }
             if let error = controller.session.files.displayError {
                 HStack {
                     Text(error).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
@@ -56,32 +92,43 @@ struct SearchPanelView: View {
                 Divider()
             }
             if controller.results.isEmpty {
-                VStack(spacing: 10) {
-                    Text(controller.session.searching ? L("Searching…") : L("No matching files"))
-                        .font(.system(size: 15, weight: .semibold))
-                    Text(L("Try fewer filters, a shorter phrase, or words you remember from the file."))
-                        .font(.system(size: 12)).foregroundStyle(.secondary)
-                    if controller.session.kindFilter != nil || controller.session.sourceFilter != nil {
-                        Button(L("Show All Matches")) {
-                            controller.session.kindFilter = nil
-                            controller.session.sourceFilter = nil
+                if controller.session.appResults.isEmpty || controller.session.searching {
+                    VStack(spacing: 10) {
+                        Text(controller.session.searching ? L("Searching…") : L("No matching files"))
+                            .font(.system(size: 15, weight: .semibold))
+                        Text(L("Try fewer filters, a shorter phrase, or words you remember from the file."))
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                        if controller.session.kindFilter != nil || controller.session.sourceFilter != nil {
+                            Button(L("Show All Matches")) {
+                                controller.session.kindFilter = nil
+                                controller.session.sourceFilter = nil
+                            }
                         }
-                    }
-                    if controller.session.files.next != nil { loadMore }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        if controller.session.files.next != nil { loadMore }
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             } else {
+                if !controller.session.appResults.isEmpty {
+                    Text(L("Matching Results"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                        .padding(.bottom, 2)
+                }
                 HStack(spacing: 0) {
                     resultList.frame(width: SearchPanelController.listWidth)
                     Divider()
-                    if let row = controller.selectedRow {
+                    if let row = controller.selectedRow ?? controller.results.first {
                         CombinedResultDetail(row: row, session: controller.session,
                                              imageSize: CGSize(width: 410, height: 214),
                                              fileImageSize: CGSize(width: 410, height: 214),
-                                             open: { controller.openSelected() },
-                                             openWith: { controller.openSelected(withApplicationAt: $0) },
+                                             open: { controller.session.select(row); controller.openSelected() },
+                                             openWith: { controller.session.select(row); controller.openSelected(withApplicationAt: $0) },
                                              beforeChoosingOther: { controller.hide() },
-                                             reveal: { controller.revealSelected() },
-                                             quickLook: { controller.toggleQuickLook() })
+                                             reveal: { controller.session.select(row); controller.revealSelected() },
+                                             quickLook: { controller.session.select(row); controller.toggleQuickLook() })
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else { Spacer() }
                 }
@@ -90,11 +137,26 @@ struct SearchPanelView: View {
     }
 
     private var resultList: some View {
-        ScrollViewReader { proxy in
+        let selectedID = controller.selectedRow?.id
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(controller.results) { row in
-                        panelRow(row).id(row.id)
+                        PanelResultRowView(
+                            row: row,
+                            isSelected: row.id == selectedID,
+                            glassStyle: glassStyle,
+                            pasteboard: controller.pasteboard,
+                            onSelect: { controller.select(row) },
+                            onOpen: { controller.select(row); controller.openSelected() },
+                            onOpenWith: { controller.select(row); controller.openSelected(withApplicationAt: $0) },
+                            onWillChooseOther: { controller.hide() },
+                            onReveal: { controller.select(row); controller.revealSelected() },
+                            onCopy: { controller.session.copy(row, pathOnly: $0, to: controller.pasteboard) },
+                            onDrag: { controller.session.recordRecentSearch() }
+                        )
+                        .equatable()
+                        .id(row.id)
                     }
                     if controller.session.files.next != nil { loadMore.padding(8) }
                     if (controller.session.files.isAutomatic || controller.session.files.mode == .meaning),
@@ -115,44 +177,6 @@ struct SearchPanelView: View {
         Button(controller.session.files.searching ? L("Loading…") : L("Load More")) {
             controller.session.files.loadMore()
         }.disabled(controller.session.files.searching).controlSize(.small)
-    }
-
-    private func panelRow(_ row: CombinedSearchResult) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            ThumbnailView(url: row.url, side: 34, iconOnly: row.kind == .code || row.kind == .folders)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 4) {
-                    Text(row.title).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.middle)
-                    if let place = row.semantic?.place { PlaceBadge(text: place) }
-                }
-                Text(row.folder).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
-                if let match = row.file?.matches.first {
-                    Text("\(match.line): \(match.text.trimmingCharacters(in: .whitespaces))")
-                        .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
-                }
-                HStack(spacing: 4) {
-                    ForEach(SearchMatchSource.allCases.filter(row.sources.contains)) { source in
-                        Text(source.title).font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Capsule().fill(Color.primary.opacity(0.07)))
-                    }
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(row.id == controller.selectedRow?.id ? Color.accentColor.opacity(0.24) : .clear))
-        .overlay(FileDragArea(url: row.url, openTitle: row.semantic?.openTitle ?? L("Open"),
-                              onClick: { controller.select(row) },
-                              onOpen: { controller.select(row); controller.openSelected() },
-                              onOpenWith: { controller.select(row); controller.openSelected(withApplicationAt: $0) },
-                              onWillChooseOther: { controller.hide() },
-                              onReveal: { controller.select(row); controller.revealSelected() },
-                              onCopy: { controller.session.copy(row, pathOnly: $0, to: controller.pasteboard) },
-                              onDrag: { controller.session.recordRecentSearch() }))
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(row.id == controller.selectedRow?.id ? .isSelected : [])
     }
 
     private var footer: some View {
@@ -177,6 +201,77 @@ struct SearchPanelView: View {
     }
 }
 
+private struct PanelResultRowView: View, Equatable {
+    let row: CombinedSearchResult
+    let isSelected: Bool
+    let glassStyle: GlassStyle
+    let pasteboard: NSPasteboard
+    let onSelect: () -> Void
+    let onOpen: () -> Void
+    let onOpenWith: (URL) -> Void
+    let onWillChooseOther: () -> Void
+    let onReveal: () -> Void
+    let onCopy: (Bool) -> Void
+    let onDrag: () -> Void
+
+    static func == (lhs: PanelResultRowView, rhs: PanelResultRowView) -> Bool {
+        lhs.row.id == rhs.row.id
+            && lhs.isSelected == rhs.isSelected
+            && lhs.glassStyle == rhs.glassStyle
+            && lhs.row.sources == rhs.row.sources
+            && lhs.row.semantic?.place == rhs.row.semantic?.place
+            && lhs.row.file?.matches.first?.line == rhs.row.file?.matches.first?.line
+            && lhs.row.file?.matches.first?.text == rhs.row.file?.matches.first?.text
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            ThumbnailView(url: row.url, side: 34, iconOnly: row.kind == .code || row.kind == .folders)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Text(row.title).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                    if let place = row.semantic?.place { PlaceBadge(text: place) }
+                }
+                Text(row.folder).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                if let match = row.file?.matches.first {
+                    Text("\(match.line): \(match.text.trimmingCharacters(in: .whitespaces))")
+                        .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                HStack(spacing: 4) {
+                    ForEach(SearchMatchSource.allCases.filter(row.sources.contains)) { source in
+                        Text(source.title).font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.accentColor.opacity(glassStyle == .frosted ? 0.24 : 0.22))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.5)
+                    )
+            }
+        }
+        .overlay(FileDragArea(url: row.url, openTitle: row.semantic?.openTitle ?? L("Open"),
+                              onClick: onSelect,
+                              onOpen: onOpen,
+                              onOpenWith: onOpenWith,
+                              onWillChooseOther: onWillChooseOther,
+                              onReveal: onReveal,
+                              onCopy: onCopy,
+                              onDrag: onDrag))
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
 struct ThumbnailView: View {
     static let side: CGFloat = 36
     let url: URL
@@ -193,7 +288,7 @@ struct ThumbnailView: View {
                     .resizable()
                     .aspectRatio(contentMode: .fill)
             } else {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                Image(nsImage: IconCache.shared.icon(for: url, isDirectory: iconOnly && url.hasDirectoryPath))
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .padding(2)
@@ -203,7 +298,7 @@ struct ThumbnailView: View {
         .clipShape(RoundedRectangle(cornerRadius: side > 60 ? 8 : 6, style: .continuous))
         .task(id: url) {
             guard !iconOnly else { return }
-            image = Thumbnails.shared.cached(url, side: side)
+            image = Thumbnails.shared.cached(url, side: side, scale: scale)
             if image == nil {
                 image = await Thumbnails.shared.load(url, side: side, scale: scale)
             }
@@ -214,19 +309,20 @@ struct ThumbnailView: View {
 /// Compact language switcher (`中`/`EN`) and offline TinyASR microphone toggle for native search bars.
 struct VoiceSearchControls: View {
     @Bindable var voice: VoiceController
+    var glassStyle: GlassStyle = .frosted
     let onTranscript: (String, Bool) -> Void
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 5) {
             Button {
                 voice.setLanguage(voice.language == "zh" ? "en" : "zh")
             } label: {
                 Text(voice.language == "zh" ? "中" : "EN")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .findexGlass(shape: Capsule(), interactive: true, style: glassStyle)
             }
             .buttonStyle(.plain)
             .help(L("Switch voice recognition language"))
@@ -236,15 +332,17 @@ struct VoiceSearchControls: View {
                 voice.toggleListening(onTranscript: onTranscript)
             } label: {
                 if voice.asrDownloading || voice.asrVerifying {
-                    ProgressView().controlSize(.small).frame(width: 22, height: 22)
+                    ProgressView().controlSize(.small).frame(width: 26, height: 26)
                 } else {
                     Image(systemName: voice.isListening ? "mic.fill" : "mic")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(voice.isListening ? AnyShapeStyle(Color.red) : AnyShapeStyle(.secondary))
-                        .frame(width: 22, height: 22)
-                        .background(
-                            Circle()
-                                .fill(voice.isListening ? Color.red.opacity(0.16 + voice.audioLevel * 0.25) : Color.clear)
+                        .frame(width: 26, height: 26)
+                        .findexGlass(
+                            shape: Circle(),
+                            interactive: true,
+                            tint: voice.isListening ? Color.red.opacity(0.22 + voice.audioLevel * 0.25) : nil,
+                            style: glassStyle
                         )
                 }
             }
@@ -387,7 +485,7 @@ final class FileDragView: NSView, NSDraggingSource {
         let item = NSDraggingItem(pasteboardWriter: url as NSURL)
         let point = convert(down.locationInWindow, from: nil)
         let side: CGFloat = 44
-        let image = Thumbnails.shared.cached(url, side: ThumbnailView.side) ?? NSWorkspace.shared.icon(forFile: url.path)
+        let image = Thumbnails.shared.cached(url, side: ThumbnailView.side) ?? IconCache.shared.icon(for: url)
         item.setDraggingFrame(NSRect(x: point.x - side / 2, y: point.y - side / 2, width: side, height: side),
                               contents: image)
         onDrag?()

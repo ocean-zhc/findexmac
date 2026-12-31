@@ -74,6 +74,37 @@ public final class IndexStore {
         file = directory.appendingPathComponent(name)
         db = try Database(path: file.path)
         try migrate()
+        try ensurePerformanceIndexes()
+    }
+
+    /// Idempotently creates composite and partial indexes for fast pending queues,
+    /// segment lookups, and vector reloads on both new and upgraded indexes.
+    private func ensurePerformanceIndexes() throws {
+        try db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_files_state_kind_mtime ON files(state, kind, mtime DESC);
+            CREATE INDEX IF NOT EXISTS idx_segments_file_kind ON segments(file, kind);
+            CREATE INDEX IF NOT EXISTS idx_segments_vec_not_null ON segments(id) WHERE vec IS NOT NULL;
+            """)
+    }
+
+    /// Monotonic counter incremented whenever existing vectors may be deleted or replaced.
+    /// Append-only inserts leave it unchanged so `Searcher.refreshIncremental()` can append safely.
+    public func vectorGeneration() throws -> Int64 {
+        guard let value = try meta("vec_generation"), let n = Int64(value) else { return 0 }
+        return n
+    }
+
+    private func bumpVectorGeneration() throws {
+        try db.run("""
+            INSERT INTO meta(key, value) VALUES('vec_generation', '1')
+            ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+            """)
+    }
+
+    @discardableResult
+    private func inTransaction<T>(_ body: () throws -> T) throws -> T {
+        if db.isInTransaction { return try body() }
+        return try db.transaction(body)
     }
 
     /// Bytes on disk: the database and its write-ahead log.
@@ -252,7 +283,7 @@ public final class IndexStore {
     /// Adds a file (pending) and returns its id.
     @discardableResult
     public func insert(_ file: Candidate) throws -> Int64 {
-        try db.transaction {   // the row and its name entry together
+        try inTransaction {   // the row and its name entry together
             try db.run("INSERT INTO files(path, kind, size, mtime, inode, device) VALUES(?, ?, ?, ?, ?, ?)",
                        [.text(file.path), .text(file.kind.rawValue), .int(file.size), .double(file.mtime),
                         .int(Int64(bitPattern: file.inode)), .int(Int64(bitPattern: file.device))])
@@ -264,8 +295,9 @@ public final class IndexStore {
 
     /// The file changed on disk: drop what was extracted from it and queue it again.
     public func requeue(_ id: Int64, as file: Candidate) throws {
-        try db.transaction {
+        try inTransaction {
             try deleteSegments(of: id, keepingName: true)
+            try bumpVectorGeneration()
             try db.run("""
                 UPDATE files SET kind = ?, size = ?, mtime = ?, inode = ?, device = ?, state = 'pending', detail = NULL,
                     info = NULL, indexed_at = NULL WHERE id = ?
@@ -276,8 +308,9 @@ public final class IndexStore {
 
     /// Extract and embed the file again, as it is (after a better way to read it arrived).
     func requeue(_ id: Int64) throws {
-        try db.transaction {
+        try inTransaction {
             try deleteSegments(of: id, keepingName: true)
+            try bumpVectorGeneration()
             try db.run("UPDATE files SET state = 'pending', detail = NULL, info = NULL, indexed_at = NULL WHERE id = ?",
                        [.int(id)])
         }
@@ -286,7 +319,7 @@ public final class IndexStore {
     /// Same inode, size and date at a new path: a move or rename. Only the path changes; nothing is re-embedded.
     /// (Screenshot tools move screenshots into project folders all the time.)
     public func move(_ id: Int64, to path: String) throws {
-        try db.transaction {   // the path and its name entry together
+        try inTransaction {   // the path and its name entry together
             try db.run("UPDATE files SET path = ? WHERE id = ?", [.text(path), .int(id)])
             try db.run("""
                 UPDATE fts SET name = ?, body = ? WHERE rowid IN (SELECT id FROM segments WHERE file = ? AND kind = 'name')
@@ -298,6 +331,7 @@ public final class IndexStore {
     public func delete(_ id: Int64) throws {
         try db.run("DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE file = ?)", [.int(id)])
         try db.run("DELETE FROM files WHERE id = ?", [.int(id)])
+        try bumpVectorGeneration()
     }
 
     /// Removes every file that isn't under one of `roots` (folders taken out of the app). Returns how many went.
@@ -322,6 +356,7 @@ public final class IndexStore {
             try db.run("DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE kind != 'name')")
             try db.run("DELETE FROM segments WHERE kind != 'name'")
             try db.run("UPDATE files SET state = 'pending', detail = NULL, info = NULL, indexed_at = NULL")
+            try bumpVectorGeneration()
             try setMeta("fingerprint", nil)
         }
     }
@@ -444,7 +479,7 @@ public final class IndexStore {
     /// Adds a segment; `text` goes into keyword search (normalized, see `SearchText`), `vector` into meaning search.
     public func addSegment(file: Int64, kind: SegmentKind, modality: Modality, loc: Double? = nil, locEnd: Double? = nil,
                            excerpt: String? = nil, text: String? = nil, vector: [Float]? = nil) throws {
-        try db.transaction {   // the segment and its keyword text together
+        try inTransaction {   // the segment and its keyword text together
             try db.run("INSERT INTO segments(file, kind, modality, loc, loc_end, excerpt, vec) VALUES(?, ?, ?, ?, ?, ?, ?)",
                        [.int(file), .text(kind.rawValue), .text(vector == nil ? Modality.none.rawValue : modality.rawValue),
                         .optional(loc), .optional(locEnd), .optional(excerpt),

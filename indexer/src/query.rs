@@ -1,6 +1,6 @@
 //! Name search: parse a query, scan the index in parallel, rank, top-k.
 
-use crate::index::{BM_DOUBLE, BM_FIRST, BM_SECOND, BM_START, CLASSES, Index, ZONE, Zone, char_bit, start_bit};
+use crate::index::{BM_CJK, BM_DOUBLE, BM_FIRST, BM_HAS_DIR, BM_HAS_FILE, BM_SECOND, BM_START, CLASSES, Index, ZONE, Zone, char_bit, cjk_hashes, start_bit};
 use crate::live::Live;
 use crate::walk::{FLAG_HIDDEN, KIND_DIR, KIND_FILE, KIND_LINK};
 use rayon::prelude::*;
@@ -157,6 +157,8 @@ struct TokenBits<'a> {
     /// their first half.
     spaced: [&'a [u64]; 2],
     early: [&'a [u64]; 2],
+    /// Hash bitmaps for non-ASCII UTF-8 characters (`BM_CJK + h`).
+    cjk: Vec<&'a [u64]>,
     lacks: u32,
     /// Deep with two edits: the first letter may be extra or swapped.
     skip0: bool,
@@ -177,6 +179,13 @@ impl<'a> TokenBits<'a> {
             .collect();
         classes.extend((0..CLASSES).filter(|&c| twice & (1 << c) != 0).map(|c| (doubles[c], [idx.bitmap(BM_DOUBLE + c); 2], true, false)));
         classes.sort_by_key(|x| x.0);
+        let mut cm = cjk_hashes(&t.text);
+        let mut cjk = Vec::new();
+        while cm != 0 {
+            let h = cm.trailing_zeros() as usize;
+            cm &= cm - 1;
+            cjk.push(idx.bitmap(BM_CJK + h));
+        }
         let first = |b: u8| idx.bitmap(BM_FIRST + class(b));
         let start = |b: u8| [idx.bitmap(BM_START + crate::index::start_hash(b)), first(b)];
         let skip0 = t.deep && t.edits > 1;
@@ -186,6 +195,7 @@ impl<'a> TokenBits<'a> {
             start: (t.edits > 0).then(|| [start(t.text[0]), start(t.text[skip0 as usize])]),
             spaced: pair(class(b' ')),
             early: [first(t.text[0]), first(t.text[(t.text.len() > 1) as usize])],
+            cjk,
             lacks: t.lacks(),
             skip0,
             deep: t.deep,
@@ -235,6 +245,11 @@ impl<'a> TokenBits<'a> {
         // token missing one (or two); deep, ones with every class of the
         // rest (and its first letter early, or a space).
         let (mut all, mut one, mut two) = ([!0; B], [0; B], [0; B]);
+        for bm in &self.cjk {
+            for j in 0..B {
+                all[j] &= bm[w + j];
+            }
+        }
         let mut rest: [u64; B] = std::array::from_fn(|j| if DEEP { self.early[0][w + j] | self.early[1][w + j] | has(&self.spaced, j) } else { 0 });
         for &(ref b, may_miss, in_rest) in &self.classes {
             if none(&[all, one, two, rest]) {
@@ -366,11 +381,14 @@ const TYPO2_MIN_LEN: usize = 8;
 const TYPO_COST: i32 = 60;
 
 /// How many edits a token's typo matches may take.
+/// Counts Unicode scalars and disables byte-level typos for non-ASCII tokens
+/// so 2-3 Chinese characters never match across corrupted UTF-8 lead bytes.
 fn typo_edits(text: &[u8], mode: Mode) -> u32 {
-    if mode != Mode::Fuzzy {
+    if mode != Mode::Fuzzy || text.iter().any(|&b| b >= 0x80) {
         return 0;
     }
-    (text.len() >= TYPO_MIN_LEN) as u32 + (text.len() >= TYPO2_MIN_LEN) as u32
+    let chars = text.len();
+    (chars >= TYPO_MIN_LEN) as u32 + (chars >= TYPO2_MIN_LEN) as u32
 }
 
 #[derive(Clone, Default)]
@@ -1187,10 +1205,77 @@ pub fn fuzzy_score(name: &[u8], q: &[u8]) -> Option<i32> {
 /// (`Index::uname_wide`): what follows it is masked off.
 type Wide<'a> = Option<&'a [u8; 64]>;
 
+/// Character-safe fuzzy matcher for queries containing non-ASCII UTF-8 bytes
+/// (e.g. CJK). Prevents matching scattered UTF-8 lead bytes `0xE4..0xE9` across
+/// unrelated Chinese characters.
+fn fuzzy_score_utf8(name: &[u8], q: &[u8], cap: i32) -> Option<i32> {
+    let q_str = std::str::from_utf8(q).ok()?;
+    let name_str = String::from_utf8_lossy(name);
+    let q_chars: Vec<char> = q_str.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let n_chars: Vec<char> = name_str.chars().map(|c| c.to_ascii_lowercase()).collect();
+    if q_chars.is_empty() {
+        return None;
+    }
+    // Leftmost-ending character match.
+    let mut end = 0;
+    let mut from = 0;
+    for &qc in &q_chars {
+        let off = n_chars[from..].iter().position(|&nc| nc == qc)?;
+        end = from + off;
+        from = end + 1;
+    }
+    // Shrink from the right to minimize span.
+    let mut start = end + 1;
+    for &qc in q_chars.iter().rev() {
+        start = n_chars[..start].iter().rposition(|&nc| nc == qc)?;
+    }
+    let mut score = 0i32;
+    let mut at = start;
+    let mut first_bonus = 0;
+    for (k, &qc) in q_chars.iter().enumerate() {
+        let mut run = false;
+        if k > 0 {
+            let last = at;
+            at = last + 1 + n_chars[last + 1..=end].iter().position(|&nc| nc == qc)?;
+            run = at == last + 1;
+            if !run {
+                score += GAP_START + (at - last - 2) as i32 * GAP_EXT;
+            }
+        }
+        let prev = if at == 0 { Class::Delim } else { n_chars[at - 1].is_ascii().then(|| class(n_chars[at - 1] as u8)).unwrap_or(Class::Other) };
+        let cur = n_chars[at].is_ascii().then(|| class(n_chars[at] as u8)).unwrap_or(Class::Other);
+        let mut b = bonus(prev, cur);
+        if run {
+            if b >= BONUS_BOUNDARY && b > first_bonus {
+                first_bonus = b;
+            }
+            b = b.max(first_bonus).max(BONUS_CONSEC);
+        } else {
+            first_bonus = b;
+        }
+        score += SCORE_MATCH + if k == 0 { b * 2 } else { b };
+    }
+    let off = (n_chars.len() > 1 && n_chars[0] == '.') as usize;
+    let stem_end = n_chars.iter().rposition(|&c| c == '.').filter(|&p| p > off).unwrap_or(n_chars.len());
+    let (placed, len) = if start != off || end + 1 - start != q_chars.len() {
+        (0, name.len())
+    } else if end + 1 == n_chars.len() {
+        (100 + DOT_WHOLE * off as i32, q.len())
+    } else if end + 1 == stem_end {
+        (100, q.len())
+    } else {
+        (30, name.len())
+    };
+    Some(score + placed.min(cap) - (len as i32).min(80) / 3)
+}
+
 /// `fuzzy_score` with the whole-name/stem/prefix bonus capped at `cap`.
 fn fuzzy_score_capped(name: &[u8], wide: Wide, q: &[u8], cap: i32) -> Option<i32> {
     if let Some(s) = prefix_score(name, q, cap) {
         return Some(s);
+    }
+    if q.iter().any(|&b| b >= 0x80) {
+        return fuzzy_score_utf8(name, q, cap);
     }
     #[cfg(not(target_arch = "aarch64"))]
     let _ = wide;
@@ -2186,7 +2271,8 @@ impl Searcher<'_> {
     fn rankable<'q>(&self, q: &'q Query, lo: usize, hi: usize) -> Option<(&'q Token, bool)> {
         let mut pos = q.tokens.iter().filter(|t| !t.negate);
         let (Some(t), None) = (pos.next(), pos.next()) else { return None };
-        if t.mode != Mode::Fuzzy || q.kind.is_some() || q.size != (0, u64::MAX) || q.mtime != (0, u32::MAX) || q.path_re.is_some() || q.limit == 0 {
+        let kind_fast = q.kind.is_none() || (matches!(q.kind, Some(KIND_FILE | KIND_DIR)) && !q.apps);
+        if t.mode != Mode::Fuzzy || !kind_fast || q.size != (0, u64::MAX) || q.mtime != (0, u32::MAX) || q.path_re.is_some() || q.limit == 0 {
             return None;
         }
         // Typing on from a table (the last query was narrow): narrowing it
@@ -2233,7 +2319,12 @@ impl Searcher<'_> {
         let tweak = |flags: u8| 10 + if flags & NF_APP != 0 { 25 } else { 0 } - if flags & NF_DOT != 0 { 8 } else { 0 };
         let neg: Vec<&Token> = q.tokens.iter().filter(|t| t.negate).collect();
         let scoped = within.is_some();
-        let within = |w: usize| within.map_or(!0, |s| s.bits[w]);
+        let kind_bits: Option<&[u64]> = match q.kind {
+            Some(KIND_FILE) if !q.apps => Some(idx.bitmap(BM_HAS_FILE)),
+            Some(KIND_DIR) if !q.apps => Some(idx.bitmap(BM_HAS_DIR)),
+            _ => None,
+        };
+        let within = |w: usize| within.map_or(!0, |s| s.bits[w]) & kind_bits.map_or(!0, |b| b[w]);
         // Name k, given its word's `TokenBits::word`: its hit and the bound
         // on its entries.
         let score = |k: u32, (_, clean, typo): (u64, u64, u64), re: Option<&regex::bytes::Regex>| -> Option<Cand> {
@@ -2489,7 +2580,8 @@ impl Searcher<'_> {
             };
             let (mut got, mut h) = (Vec::new(), vec![0u32; BINS]);
             for &k in by_key.heads[t0 as usize].iter().chain(by_key.short[t0 as usize].iter().filter(|k| whole(k))) {
-                if tb.word(k as usize / 64).0 >> (k % 64) & 1 != 0 {
+                let (kw, ki) = (k as usize / 64, k % 64);
+                if within(kw) >> ki & 1 != 0 && tb.word(kw).0 >> ki & 1 != 0 {
                     let c = cheap(info[k as usize]);
                     h[bin(c)] += 1;
                     got.push((c, k));
@@ -2543,9 +2635,10 @@ impl Searcher<'_> {
     /// counts, or a big folder in the way).
     fn spread(&self, q: &Query, pos: &[&Token], neg: &[&Token], lo: usize, hi: usize) -> Option<Vec<Hit>> {
         let idx = &self.live.base;
+        let kind_fast = q.kind.is_none() || (matches!(q.kind, Some(KIND_FILE | KIND_DIR)) && !q.apps);
         if pos.len() < 2
             || pos.iter().any(|t| t.mode != Mode::Fuzzy)
-            || q.kind.is_some()
+            || !kind_fast
             || q.size != (0, u64::MAX)
             || q.mtime != (0, u32::MAX)
             || q.path_re.is_some()
@@ -2557,7 +2650,12 @@ impl Searcher<'_> {
         let (dstart, dend, dlen, dprior) =
             (|d: u32| idx.dir_start(d as usize), |d: u32| idx.dir_end(d as usize), |d: u32| idx.dir_len(d as usize), idx.dir_prior());
         let scope = (q.scope.is_some() && hi - lo <= idx.u / 4).then(|| self.scope_names(lo, hi));
-        let within = |w: usize| scope.as_ref().map_or(!0, |s| s.bits[w]);
+        let kind_bits: Option<&[u64]> = match q.kind {
+            Some(KIND_FILE) if !q.apps => Some(idx.bitmap(BM_HAS_FILE)),
+            Some(KIND_DIR) if !q.apps => Some(idx.bitmap(BM_HAS_DIR)),
+            _ => None,
+        };
+        let within = |w: usize| scope.as_ref().map_or(!0, |s| s.bits[w]) & kind_bits.map_or(!0, |b| b[w]);
         let dot = idx.bitmap(crate::index::BM_DOT);
         let m = pos.len();
         let pen = |len: usize| (len as i32).min(80) / 3;
@@ -4087,5 +4185,64 @@ mod tests {
     fn app_links_only_as_folders() {
         assert!(Query::parse("type:app", "/h").unwrap().kind_ok(KIND_LINK));
         assert!(!Query::parse("type:app kind:file", "/h").unwrap().kind_ok(KIND_LINK));
+    }
+
+    /// Non-ASCII Chinese tokens never trigger UTF-8 byte-level typos or
+    /// cross-character ghost matches (`中` E4 B8 AD vs `上` E4 B8 8A).
+    #[test]
+    fn cjk_no_byte_level_ghost_or_typo_match() {
+        assert_eq!(typo_edits("中文".as_bytes(), Mode::Fuzzy), 0);
+        assert_eq!(typo_edits("中文简历".as_bytes(), Mode::Fuzzy), 0);
+        assert!(fuzzy_score("上海市.txt".as_bytes(), "中文".as_bytes()).is_none());
+        assert!(fuzzy_score("中文简历.pdf".as_bytes(), "中文".as_bytes()).is_some());
+        let names = ["中文报告.pdf", "上海市.txt", "关于我.md", "季度总结.docx"];
+        let mut blob = Vec::new();
+        let mut ents = Vec::new();
+        for nm in names {
+            let off = blob.len() as u32;
+            blob.extend_from_slice(nm.as_bytes());
+            ents.push(RawEnt { name_off: off, name_len: nm.len() as u16, kind: KIND_FILE, size: 1, mtime: 1, child: NONE });
+        }
+        let l = Live::new(Index::build(vec![Listing { id: 0, names: blob, ents }], 0, 0, b"/h"));
+        let q = Query::parse("中文", "/h").unwrap();
+        let hits = Searcher { live: &l }.search(&q);
+        assert_eq!(hits.len(), 1);
+        let mut p = Vec::new();
+        l.base.path(hits[0].idx as usize, &mut p);
+        assert!(String::from_utf8_lossy(&p).ends_with("中文报告.pdf"));
+    }
+
+    /// `kind:file` keeps `rankable()` enabled and returns only files.
+    #[test]
+    fn kind_file_uses_ranked_fast_path() {
+        let mut blob = Vec::new();
+        let mut ents = Vec::new();
+        let mut next_id = 1u32;
+        let mut listings = vec![Listing { id: 0, names: Vec::new(), ents: Vec::new() }];
+        for i in 0..20 {
+            let name = format!("item_{i}");
+            let off = blob.len() as u32;
+            blob.extend_from_slice(name.as_bytes());
+            let is_dir = i % 2 == 0;
+            let child = if is_dir {
+                let id = next_id;
+                next_id += 1;
+                listings.push(Listing { id, names: Vec::new(), ents: Vec::new() });
+                id
+            } else {
+                NONE
+            };
+            ents.push(RawEnt { name_off: off, name_len: name.len() as u16, kind: if is_dir { KIND_DIR } else { KIND_FILE }, size: 1, mtime: 1, child });
+        }
+        listings[0].names = blob;
+        listings[0].ents = ents;
+        let l = Live::new(Index::build(listings, 0, 0, b"/h"));
+        let q = Query::parse("kind:file item", "/h").unwrap();
+        let s = Searcher { live: &l };
+        let hits = s.search(&q);
+        assert_eq!(hits.len(), 10);
+        assert!(hits.iter().all(|h| l.base.kind(h.idx as usize) & 3 == KIND_FILE));
+        assert!(l.base.holding(b"item_1").len() == 1);
+        assert!(l.base.holding(b"item_0").is_empty());
     }
 }

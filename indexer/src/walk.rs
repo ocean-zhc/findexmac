@@ -52,6 +52,8 @@ pub struct LazyDirs {
     names: Vec<Vec<u8>>,
     /// Folders found holding a CACHEDIR.TAG, in crawl or live listings.
     pub cachedir: RwLock<HashSet<Vec<u8>>>,
+    /// Lock-free count mirroring `cachedir.len()` so `unit()` skips the read lock when empty.
+    cachedir_len: AtomicUsize,
     /// What `cachedir` held after its last prune.
     kept: AtomicUsize,
     /// CACHEDIR.TAG marking is on (off with the defaults).
@@ -78,6 +80,7 @@ impl LazyDirs {
             prefixes: if no_lazy { Vec::new() } else { LAZY_PREFIXES.iter().map(|p| expand(p.as_bytes(), home)).collect() },
             names: if no_lazy { Vec::new() } else { LAZY_NAMES.iter().map(|n| n.as_bytes().to_vec()).collect() },
             cachedir: RwLock::new(HashSet::new()),
+            cachedir_len: AtomicUsize::new(0),
             kept: AtomicUsize::new(0),
             cache_dirs: !no_lazy,
         }
@@ -93,7 +96,9 @@ impl LazyDirs {
     /// a tagged folder is learned.
     pub fn seed(&self, idx: &crate::index::Index) {
         if self.cache_dirs {
-            self.cachedir.write().unwrap().extend(idx.holding(CACHE_TAG));
+            let mut set = self.cachedir.write().unwrap();
+            set.extend(idx.holding(CACHE_TAG));
+            self.cachedir_len.store(set.len(), Ordering::Relaxed);
         }
     }
 
@@ -104,7 +109,9 @@ impl LazyDirs {
         let n = {
             let mut set = self.cachedir.write().unwrap();
             set.insert(path.to_vec());
-            set.len()
+            let len = set.len();
+            self.cachedir_len.store(len, Ordering::Relaxed);
+            len
         };
         if n > 2 * self.kept.load(Ordering::Relaxed).max(PRUNE_MIN) {
             self.prune();
@@ -120,7 +127,9 @@ impl LazyDirs {
             let tag = [p.as_slice(), b"/", CACHE_TAG].concat();
             std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(&tag)).is_ok_and(|m| m.is_file())
         });
-        self.kept.store(set.len(), Ordering::Relaxed);
+        let len = set.len();
+        self.cachedir_len.store(len, Ordering::Relaxed);
+        self.kept.store(len, Ordering::Relaxed);
     }
 
     /// The unit a lazy path's changes batch under, as its length within
@@ -140,7 +149,8 @@ impl LazyDirs {
                 });
             }
         }
-        let set = self.cachedir.read().unwrap();
+        let has_cachedir = self.cachedir_len.load(Ordering::Relaxed) > 0;
+        let set = has_cachedir.then(|| self.cachedir.read().unwrap());
         let mut i = 0usize;
         while i < path.len() {
             let start = if path[i] == b'/' { i + 1 } else { i };
@@ -148,7 +158,9 @@ impl LazyDirs {
                 break;
             }
             let end = path[start..].iter().position(|&b| b == b'/').map_or(path.len(), |p| start + p);
-            if self.names.iter().any(|n| &path[start..end] == n.as_slice()) || (!set.is_empty() && set.contains(&path[..end])) {
+            if self.names.iter().any(|n| &path[start..end] == n.as_slice())
+                || set.as_ref().is_some_and(|s| s.contains(&path[..end]))
+            {
                 return Some(end);
             }
             i = end;
@@ -201,22 +213,51 @@ pub fn blocked(path: &[u8]) -> bool {
     SKIP.get().is_some_and(|s| s.iter().any(|s| path.starts_with(s.as_slice()) && (path.len() == s.len() || path[s.len()] == b'/')))
 }
 
+/// Resolve an open directory fd's absolute path via `F_GETPATH` only on the rare
+/// directories that actually carry `CACHEDIR.TAG`, instead of allocating a full
+/// path `Vec<u8>` for every directory on disk.
+fn fd_path(fd: i32) -> Option<Vec<u8>> {
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    (len > 0).then(|| buf[..len].to_vec())
+}
+
 /// A folder holding a regular file named CACHEDIR.TAG is a cache wherever
 /// it sits: remember it so its changes are applied lazily — and forget it
 /// the day a listing of it no longer holds the tag.
-fn learn_cachedir(path: Option<&[u8]>, l: &Listing) {
-    if !LAZY.get().is_some_and(|s| s.cache_dirs) {
+fn learn_cachedir_fd(fd: i32, path: Option<&[u8]>, l: &Listing) {
+    let Some(lazy) = LAZY.get().filter(|s| s.cache_dirs) else {
         return;
-    }
+    };
     let tagged =
         l.ents.iter().any(|e| e.kind & 3 == KIND_FILE && &l.names[e.name_off as usize..e.name_off as usize + e.name_len as usize] == CACHE_TAG);
-    let Some(p) = path else { return };
-    let set = &LAZY.get().unwrap().cachedir;
     if tagged {
-        LAZY.get().unwrap().learn(p);
-    } else if set.read().unwrap().contains(p) {
-        set.write().unwrap().remove(p);
+        if let Some(p) = path {
+            lazy.learn(p);
+        } else if fd >= 0
+            && let Some(p) = fd_path(fd)
+        {
+            lazy.learn(&p);
+        }
+        return;
     }
+    // Fast path: when no CACHEDIR paths are recorded or we didn't track a path, skip the lock.
+    if lazy.cachedir_len.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(p) = path else { return };
+    if lazy.cachedir.read().unwrap().contains(p) {
+        let mut set = lazy.cachedir.write().unwrap();
+        set.remove(p);
+        lazy.cachedir_len.store(set.len(), Ordering::Relaxed);
+    }
+}
+
+fn learn_cachedir(path: Option<&[u8]>, l: &Listing) {
+    learn_cachedir_fd(-1, path, l);
 }
 
 const ATTR_CMN_ERROR: u32 = 0x2000_0000;
@@ -277,19 +318,33 @@ pub fn scan_disk(threads: usize) -> Vec<Listing> {
     scan_with(b"/", threads, true)
 }
 
+fn scan_pool(threads: usize) -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads.max(2))
+            .thread_name(|i| format!("findex-walk-{i}"))
+            .start_handler(|_| crate::no_materialize())
+            .build()
+            .unwrap()
+    })
+}
+
 fn scan_with(root: &[u8], threads: usize, disk: bool) -> Vec<Listing> {
     raise_fd_limit();
     let fd = if blocked(root) { -1 } else { CString::new(root).map_or(-1, |c| unsafe { libc::open(c.as_ptr(), OPEN_DIR) }) };
-    // Paths are only tracked when there is something to skip or to learn
-    // (a CACHEDIR.TAG needs its folder's path).
-    let path = (SKIP.get().is_some() || LAZY.get().is_some()).then(|| root.to_vec());
+    // Only track full paths when SKIP is configured (to skip consent-gated
+    // folders and record EPERM refusals). CACHEDIR.TAG resolves its rare path
+    // lazily via `F_GETPATH`, restoring empty-directory skipping and eliminating
+    // per-directory path allocations across the whole disk.
+    let path = SKIP.get().is_some().then(|| root.to_vec());
     let mut l = Listing { id: 0, names: Vec::new(), ents: Vec::new() };
     if fd >= 0 {
         if disk {
             yield_to_searches();
         }
         list_fd(fd, &mut l);
-        learn_cachedir(path.as_deref(), &l);
+        learn_cachedir_fd(fd, path.as_deref(), &l);
     }
     // A folder holding no folder (most new ones) needs no pool: its threads
     // cost ~120 us of CPU a scan, most of what a burst of new folders costs.
@@ -305,8 +360,9 @@ fn scan_with(root: &[u8], threads: usize, disk: bool) -> Vec<Listing> {
         }
         return vec![l];
     }
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).start_handler(|_| crate::no_materialize()).build().unwrap();
-    let ctx = Ctx { next_id: AtomicU32::new(1), out: (0..threads + 1).map(|_| Mutex::new(Vec::new())).collect(), disk };
+    let pool = scan_pool(threads);
+    let out_slots = pool.current_num_threads() + 1;
+    let ctx = Ctx { next_id: AtomicU32::new(1), out: (0..out_slots).map(|_| Mutex::new(Vec::new())).collect(), disk };
     pool.scope(|s| descend(s, fd, path, l, &ctx));
     let parts: Vec<Vec<Listing>> = ctx.out.into_iter().map(|m| m.into_inner().unwrap()).collect();
     let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
@@ -375,7 +431,7 @@ fn finish_dir<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, id: u32, ctx: &
         yield_to_searches();
     }
     list_fd(fd, &mut l);
-    learn_cachedir(path.as_deref(), &l);
+    learn_cachedir_fd(fd, path.as_deref(), &l);
     descend(s, fd, path, l, ctx);
 }
 
@@ -395,8 +451,9 @@ fn descend<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, mut l: Listing, ct
             }
             e.child = ctx.next_id.fetch_add(1, Ordering::Relaxed);
             let name = CString::new(name).unwrap_or_default();
-            // (With paths tracked, opening is how refusals get recorded.)
-            if maybe_empty && child_path.is_none() && entry_count(fd, &name) == Some(0) {
+            // Skip truly empty directories unless SKIP is tracking EPERM refusals.
+            // (An empty directory cannot hold CACHEDIR.TAG, so LAZY no longer disables this.)
+            if maybe_empty && SKIP.get().is_none() && entry_count(fd, &name) == Some(0) {
                 empty.push(e.child);
             } else {
                 kids.push((name, e.child, child_path));
@@ -599,8 +656,8 @@ mod tests {
         // A name nested in a name: the outer one is the unit.
         assert_eq!(unit(&s, b"/a/node_modules/x/node_modules/y"), Some(&b"/a/node_modules"[..]));
         // A learned CACHEDIR dir, and the topmost one of two.
-        s.cachedir.write().unwrap().insert(b"/cc/target".to_vec());
-        s.cachedir.write().unwrap().insert(b"/cc/target/inner".to_vec());
+        s.learn(b"/cc/target");
+        s.learn(b"/cc/target/inner");
         assert_eq!(unit(&s, b"/cc/target/deep/d"), Some(&b"/cc/target"[..]));
         assert_eq!(unit(&s, b"/cc/target"), Some(&b"/cc/target"[..]));
         assert_eq!(unit(&s, b"/cc/other"), None);
@@ -677,7 +734,7 @@ mod tests {
     fn cachedir_gone_is_forgotten() {
         let _ = LAZY.set(LazyDirs::build(b"/h", false));
         let gone = b"/nonexistent-findex-index-cachedir".to_vec();
-        LAZY.get().unwrap().cachedir.write().unwrap().insert(gone.clone());
+        LAZY.get().unwrap().learn(&gone);
         assert!(list_one(&gone).is_none());
         assert!(!LAZY.get().unwrap().cachedir.read().unwrap().contains(&gone));
     }

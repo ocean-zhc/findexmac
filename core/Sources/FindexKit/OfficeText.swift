@@ -465,15 +465,33 @@ struct XMLScanner {
     }
 
     private func starts(with prefix: String, at index: Int) -> Bool {
-        let prefix = Array(prefix.utf8)
-        return index + prefix.count <= bytes.count && bytes[index..<index + prefix.count].elementsEqual(prefix)
+        let utf8 = prefix.utf8
+        let count = utf8.count
+        guard index + count <= bytes.count else { return false }
+        var i = index
+        for b in utf8 {
+            if bytes[i] != b { return false }
+            i += 1
+        }
+        return true
     }
 
     private func find(_ needle: String, from index: Int) -> Int? {
-        let needle = Array(needle.utf8)
+        let utf8 = needle.utf8
+        let count = utf8.count
+        guard count > 0, let first = utf8.first else { return index }
         var i = index
-        while i + needle.count <= bytes.count {
-            if bytes[i] == needle[0], bytes[i..<i + needle.count].elementsEqual(needle) { return i }
+        let limit = bytes.count - count
+        while i <= limit {
+            if bytes[i] == first {
+                var j = i
+                var matched = true
+                for b in utf8 {
+                    if bytes[j] != b { matched = false; break }
+                    j += 1
+                }
+                if matched { return i }
+            }
             i += 1
         }
         return nil

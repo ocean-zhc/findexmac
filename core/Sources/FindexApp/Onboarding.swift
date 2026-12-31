@@ -4,9 +4,8 @@ import Observation
 import SwiftUI
 
 /// First launch, in four steps: what Findex does, which folders to search (with how long the first pass takes), the
-/// hotkey (try it), and done; a fifth, code search, when there are folders with code on the Mac (it stays off unless
-/// you turn it on there). The model downloads from Get Started on, shown at the bottom of every later step, and
-/// the chosen folders start indexing as soon as you continue past them.
+/// hotkey (try it), and done. The model downloads from Get Started on, shown at the bottom of every later step, and
+/// the chosen folders start indexing as soon as you continue past them. Code search is handled by `findex-index`.
 final class OnboardingController: NSObject, NSWindowDelegate {
     let state: OnboardingState
     private unowned let app: AppController
@@ -65,18 +64,12 @@ final class OnboardingController: NSObject, NSWindowDelegate {
 @Observable
 final class OnboardingState {
     enum Step: Int, CaseIterable {
-        case welcome, folders, code, shortcut, ready
+        case welcome, folders, shortcut, ready
     }
 
     private(set) var step = Step.welcome
     /// The folders to search, with their estimates and subfolders; applied on Continue.
     let folders: FolderChoices
-    /// Code search's folders, offered when the Mac has folders with code (`CodeFolders`); applied on Continue when
-    /// `searchCode` is on.
-    let codeFolders: FolderChoices
-    var searchCode = false {
-        didSet { if searchCode { codeFolders.startEstimates() } }
-    }
     /// You pressed the hotkey on the shortcut step.
     private(set) var hotkeyWorked = false
     var launchAtLogin: Bool
@@ -99,13 +92,6 @@ final class OnboardingState {
             !candidates.contains { $0.path == root.path || $0.path == FolderSelection.parent(root.path) }
         }
         folders = FolderChoices(rows: candidates + others, selection: selection, types: settings.excludedTypes)
-        let codeCandidates = CodeFolders.candidates(searched: [])
-        codeFolders = FolderChoices(rows: codeCandidates,
-                                    selection: FolderSelection(chosen: settings.codeRoots.isEmpty
-                                                                   ? codeCandidates.map(\.path)
-                                                                   : settings.codeRoots.map(\.path)),
-                                    types: [], code: true)
-        searchCode = !settings.codeRoots.isEmpty
         launchAtLogin = app.launchesAtLogin || app.suggestsLaunchAtLogin
         indexOnBattery = settings.indexOnBattery
         skippedTypesText = settings.excludedTypes.joined(separator: ", ")
@@ -114,10 +100,7 @@ final class OnboardingState {
     var model: AppModel { app.model }
     var download: ModelDownload { app.download }
 
-    /// The steps this Mac gets: code search's only when there's code to offer.
-    var steps: [Step] {
-        Step.allCases.filter { $0 != .code || !codeFolders.rows.isEmpty }
-    }
+    var steps: [Step] { Step.allCases }
 
     /// The folders it offers: the usual home folders that exist, or `-onboardingLocations a:b:c` (tests point it at
     /// the testbed, never at real folders).
@@ -147,13 +130,6 @@ final class OnboardingState {
             // Indexing starts now (file names first; meaning once the model is in), while you set up the rest.
             folders.setTypes(skippedTypesText)
             app.applyFolders(folders.roots, excluded: folders.skipped, types: folders.types)
-            go(to: steps.contains(.code) ? .code : .shortcut)
-        case .code:
-            if searchCode, !codeFolders.roots.isEmpty {
-                app.applyCodeFolders(codeFolders.roots, excluded: codeFolders.skipped)
-            } else if !searchCode, model.hasCode {
-                app.applyCodeFolders([], excluded: [])
-            }
             go(to: .shortcut)
         case .shortcut:
             go(to: .ready)
@@ -205,15 +181,7 @@ final class OnboardingState {
     var isLoaded: Bool {
         switch step {
         case .folders: folders.estimatesDone
-        case .code: !searchCode || codeFolders.estimatesDone
         default: true
-        }
-    }
-
-    func addCodeFolders(from window: NSWindow?) {
-        app.pickFolders(for: window) { [weak self] picked in
-            guard !picked.isEmpty else { return }
-            self?.codeFolders.add(picked)
         }
     }
 }
@@ -230,7 +198,6 @@ struct OnboardingView: View {
                 switch state.step {
                 case .welcome: WelcomeStep()
                 case .folders: FoldersStep(state: state)
-                case .code: CodeStep(state: state)
                 case .shortcut: ShortcutStep(state: state)
                 case .ready: ReadyStep(state: state)
                 }
@@ -259,8 +226,8 @@ struct OnboardingView: View {
                 DownloadStatus(download: state.download)
             }
             Spacer(minLength: 8)
-            if state.step == .folders || state.step == .code && state.searchCode {
-                Text(state.step == .code ? codeSummary : foldersSummary)
+            if state.step == .folders {
+                Text(foldersSummary)
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -281,17 +248,9 @@ struct OnboardingView: View {
         switch state.step {
         case .welcome: L("Get Started")
         case .folders: state.folders.roots.isEmpty ? L("Continue") : L("Start Indexing")
-        case .code, .shortcut: L("Continue")
+        case .shortcut: L("Continue")
         case .ready: L("Done")
         }
-    }
-
-    private var codeSummary: String {
-        guard !state.codeFolders.roots.isEmpty else { return L("Check the folders with your code") }
-        guard state.codeFolders.estimatesDone else { return L("Looking at your code…") }
-        let seconds = state.codeFolders.totalSeconds
-        return seconds < 1 ? L("Under a second, \(roughBytes(state.codeFolders.totalBytes))")
-            : L("About \(roughDuration(seconds)), \(roughBytes(state.codeFolders.totalBytes))")
     }
 
     private var foldersSummary: String {
@@ -468,7 +427,7 @@ private struct SkipChoices: View {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(state.folders.selection.effectiveSkips, id: \.self) { folder in
                     HStack(spacing: 8) {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: folder))
+                        Image(nsImage: IconCache.shared.icon(for: URL(fileURLWithPath: folder), isDirectory: true))
                             .resizable()
                             .frame(width: 16, height: 16)
                         Text(tildePath(folder)).lineLimit(1).truncationMode(.middle)
@@ -513,47 +472,6 @@ private struct SkipChoices: View {
         .padding(.top, 4)
         .onAppear {
             expanded = !state.folders.selection.effectiveSkips.isEmpty || !state.folders.types.isEmpty
-        }
-    }
-}
-
-/// Code search, if you want it: a switch (off until you turn it on), then the folders with code, each opening to its
-/// repos with how long reading them takes and the room their index needs, and the editor results open in.
-private struct CodeStep: View {
-    @Bindable var state: OnboardingState
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            StepTitle(title: L("Search your code too?"),
-                      subtitle: L("Findex can find code by what it does: type code: in the search panel, as in “code: retry with backoff”. It gets an index of its own and never shows up in other searches. You can turn it on later in Settings → Code."))
-            SwitchRow(title: L("Search my code"), detail: L("Off unless you turn it on."), isOn: $state.searchCode)
-                .padding(14)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.04)))
-            if state.searchCode {
-                ScrollView {
-                    VStack(spacing: 6) {
-                        FolderList(choices: state.codeFolders, addTitle: L("Add Folder…")) {
-                            state.addCodeFolders(from: NSApp.keyWindow)
-                        }
-                        CodeFolderNote().padding(.top, 4)
-                    }
-                }
-                .scrollBounceBehavior(.basedOnSize)
-                HStack {
-                    Text(L("Open code in"))
-                    Picker(L("Open code in"), selection: Binding(get: { CodeEditor.chosen(state.model.settings.codeEditor).id },
-                                                              set: { state.app.setCodeEditor($0) })) {
-                        ForEach(CodeEditor.installed) { editor in Text(editor.name).tag(editor.id) }
-                        Text(CodeEditor.defaultApp.name).tag(CodeEditor.defaultApp.id)
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                    Spacer()
-                }
-                .font(.system(size: 12))
-                .padding(.bottom, 12)
-            }
-            Spacer(minLength: 0)
         }
     }
 }

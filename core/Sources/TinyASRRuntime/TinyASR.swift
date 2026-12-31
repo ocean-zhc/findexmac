@@ -336,8 +336,8 @@ public final class TinyASREngine: SpeechTranscriber, @unchecked Sendable {
 private final class TinyASRFileStream: TranscriptStream {
     private let engine: TinyASREngine
     private let contextTitle: String?
-    /// 45 seconds at 16 kHz (~2.8 MB Float32): enough speech for reliable language detection.
-    private let probeLimit = 16_000 * 45
+    /// 10 seconds at 16 kHz (~640 KB Float32): fast speech language detection without stalling audio decode.
+    private let probeLimit = 16_000 * 10
     private var probeBuffer: [Float] = []
     private var decoder: OpaquePointer?
     private var language = "zh"

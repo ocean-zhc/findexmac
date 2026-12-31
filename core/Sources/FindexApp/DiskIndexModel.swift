@@ -71,9 +71,32 @@ struct DiskIndexRow: Identifiable {
         self.sources = sources
     }
 
+    private struct MatchKey: Hashable {
+        let line: Int
+        let col: Int
+        let text: String
+        let isDefinition: Bool?
+        let ranges: [[Int]]?
+        let before: [String]?
+        let after: [String]?
+
+        init(_ match: DiskIndexMatch) {
+            line = match.line
+            col = match.col
+            text = match.text
+            isDefinition = match.isDefinition
+            ranges = match.ranges
+            before = match.before
+            after = match.after
+        }
+    }
+
     static func merge(_ rows: [DiskIndexRow]) -> [DiskIndexRow] {
         var merged: [DiskIndexRow] = []
+        merged.reserveCapacity(rows.count)
         var positions: [String: Int] = [:]
+        positions.reserveCapacity(rows.count)
+        var seenByIndex: [Int: Set<MatchKey>] = [:]
         for row in rows {
             guard let index = positions[row.path] else {
                 positions[row.path] = merged.count
@@ -82,12 +105,18 @@ struct DiskIndexRow: Identifiable {
             }
             let previous = merged[index]
             var matches = previous.matches
-            for match in row.matches where !matches.contains(where: {
-                $0.line == match.line && $0.text == match.text && $0.col == match.col
-                    && $0.ranges == match.ranges && $0.isDefinition == match.isDefinition
-                    && $0.before == match.before && $0.after == match.after
-            }) { matches.append(match) }
-            matches.sort { ($0.line, $0.col) < ($1.line, $1.col) }
+            if !row.matches.isEmpty {
+                var seen = seenByIndex[index] ?? Set(previous.matches.map(MatchKey.init))
+                var added = false
+                for match in row.matches where seen.insert(MatchKey(match)).inserted {
+                    matches.append(match)
+                    added = true
+                }
+                if added {
+                    seenByIndex[index] = seen
+                    matches.sort { ($0.line, $0.col) < ($1.line, $1.col) }
+                }
+            }
             merged[index] = DiskIndexRow(path: row.path, kind: previous.size == nil && row.size != nil ? row.kind : previous.kind,
                                       size: previous.size ?? row.size, modified: previous.modified ?? row.modified,
                                       git: previous.git ?? row.git, matches: matches,
@@ -106,8 +135,8 @@ struct DiskIndexRow: Identifiable {
 @Observable
 final class DiskIndexModel {
     var query = "" { didSet { if query != oldValue { run() } } }
-    var mode = DiskIndexMode.automatic { didSet { if mode != oldValue { run() } } }
-    var filters = DiskIndexFilters() { didSet { if filters != oldValue { run() } } }
+    var mode = DiskIndexMode.automatic { didSet { if mode != oldValue { run(); onStateChanged?() } } }
+    var filters = DiskIndexFilters() { didSet { if filters != oldValue { run(); onStateChanged?() } } }
     var selection: String?
     var showsFilters = false
     var showsHelp = false
@@ -124,6 +153,7 @@ final class DiskIndexModel {
     private(set) var status: DiskIndexResponse?
     private(set) var statusError: String?
     private(set) var checkingStatus = false
+    private(set) var restartingDaemon = false
     private(set) var navigated = false
     private enum Lane: Hashable { case names, content, single }
     private struct LaneState {
@@ -145,6 +175,9 @@ final class DiskIndexModel {
     @ObservationIgnored private var lanes: [Lane: LaneState] = [:]
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var noteTask: Task<Void, Never>?
+    @ObservationIgnored private var attemptedFDARestart = false
+    @ObservationIgnored private var lastRunMode: DiskIndexMode?
+    @ObservationIgnored var onStateChanged: (() -> Void)?
 
     init(client: DiskIndexClient = DiskIndexClient(), contentClient: DiskIndexClient = DiskIndexClient(),
          statusClient: DiskIndexClient = DiskIndexClient()) {
@@ -224,8 +257,6 @@ final class DiskIndexModel {
         tasks.values.forEach { $0.cancel() }
         tasks.removeAll()
         searching = false
-        rows = []
-        selection = nil
         navigated = false
         next = nil
         error = nil
@@ -234,7 +265,20 @@ final class DiskIndexModel {
         contentPending = 0
         tookUS = nil
         lanes.removeAll()
-        guard active, canSearch else { return }
+        let modeChanged = lastRunMode != mode
+        lastRunMode = mode
+        guard active, canSearch else {
+            rows = []
+            selection = nil
+            onStateChanged?()
+            return
+        }
+        // Stale-While-Revalidate: keep current rows visible while typing within the same mode so results don't flash blank.
+        if modeChanged {
+            rows = []
+            selection = nil
+            onStateChanged?()
+        }
         for lane in searchLanes { fetch(lane: lane, offset: 0, immediate: immediate) }
     }
 
@@ -288,10 +332,14 @@ final class DiskIndexModel {
         let client = lane == .content ? contentClient : client
         lanes[lane, default: LaneState()].loading = true
         lanes[lane, default: LaneState()].error = nil
-        updateResults()
+        updateResults(applyRows: false)
         tasks[lane] = Task { [weak self, client] in
             do {
-                if !immediate { try await Task.sleep(for: .milliseconds(180)) }
+                if !immediate {
+                    let delay: Duration = (lane == .content || (lane == .single && mode.searchesContent))
+                        ? .milliseconds(90) : .milliseconds(25)
+                    try await Task.sleep(for: delay)
+                }
                 try Task.checkCancellation()
                 let answer = try await client.request(request)
                 guard let self, active, current == generation, !Task.isCancelled else { return }
@@ -332,44 +380,61 @@ final class DiskIndexModel {
         }
     }
 
-    private func updateResults() {
-        let ordered = searchLanes.map { lanes[$0]?.rows ?? [] }
-        let count = ordered.map(\.count).max() ?? 0
-        rows = DiskIndexRow.merge((0..<count).flatMap { index in
-            ordered.compactMap { index < $0.count ? $0[index] : nil }
-        })
-        searching = lanes.values.contains { $0.loading }
-        // Each lane owns its offset. This is only the UI's "more available" marker.
-        next = lanes.values.contains { $0.next != nil } ? 1 : nil
-        tookUS = lanes.values.compactMap(\.tookUS).max()
-        partial = lanes.values.contains { $0.partial }
-        contentPending = lanes.values.map(\.indexing).max() ?? 0
-        let errors = searchLanes.compactMap { lane -> String? in
-            guard let message = lanes[lane]?.error else { return nil }
-            guard isAutomatic else { return message }
-            return (lane == .names ? "Names: " : "Content: ") + message
+    private func updateResults(applyRows: Bool = true) {
+        if applyRows {
+            let ordered = searchLanes.map { lanes[$0]?.rows ?? [] }
+            let count = ordered.map(\.count).max() ?? 0
+            rows = DiskIndexRow.merge((0..<count).flatMap { index in
+                ordered.compactMap { index < $0.count ? $0[index] : nil }
+            })
+            next = lanes.values.contains { $0.next != nil } ? 1 : nil
+            tookUS = lanes.values.compactMap(\.tookUS).max()
+            partial = lanes.values.contains { $0.partial }
+            contentPending = lanes.values.map(\.indexing).max() ?? 0
+            let errors = searchLanes.compactMap { lane -> String? in
+                guard let message = lanes[lane]?.error else { return nil }
+                guard isAutomatic else { return message }
+                return (lane == .names ? "Names: " : "Content: ") + message
+            }
+            error = errors.isEmpty ? nil : errors.joined(separator: "\n")
+            if selection == nil { selection = rows.first?.id }
         }
-        error = errors.isEmpty ? nil : errors.joined(separator: "\n")
-        if selection == nil { selection = rows.first?.id }
+        searching = lanes.values.contains { $0.loading }
+        if applyRows { onStateChanged?() }
     }
 
     func refreshStatus() {
         guard active else { return }
         statusTask?.cancel()
         checkingStatus = true
-        statusTask = Task { [weak self, client = statusClient] in
+        statusTask = Task { [weak self, statusClient] in
             while !Task.isCancelled {
                 let needsUpdate: Bool
                 do {
-                    let answer = try await client.request(DiskIndexRequest(op: "status"))
+                    let answer = try await statusClient.request(DiskIndexRequest(op: "status"))
                     guard let self, active, !Task.isCancelled else { return }
+                    // Auto-restart once when the app has Full Disk Access but the running daemon inherited false.
+                    if answer.fullDiskAccess == false,
+                       DiskIndexClient.appHasFullDiskAccess(),
+                       !attemptedFDARestart {
+                        attemptedFDARestart = true
+                        statusError = L("Restarting Indexer…")
+                        await client.close()
+                        await contentClient.close()
+                        await statusClient.close()
+                        try? await statusClient.restartDaemon()
+                        do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                        continue
+                    }
+                    if answer.fullDiskAccess == true { attemptedFDARestart = false }
+                    let gainedFDA = status?.fullDiskAccess == false && answer.fullDiskAccess == true
                     let wasIndexing = statusError?.hasPrefix("indexing:") == true
                     status = answer
                     statusError = nil
                     checkingStatus = false
                     needsUpdate = (answer.contentPending ?? 0) > 0
                     let finishedContent = !needsUpdate && contentPending > 0
-                    if finishedContent || (wasIndexing && lanes.values.contains { $0.error?.hasPrefix("indexing:") == true }) {
+                    if gainedFDA || finishedContent || (wasIndexing && lanes.values.contains { $0.error?.hasPrefix("indexing:") == true }) {
                         run(immediate: true)
                     }
                 } catch {
@@ -381,6 +446,24 @@ final class DiskIndexModel {
                 guard needsUpdate else { return }
                 do { try await Task.sleep(for: .seconds(3)) } catch { return }
             }
+        }
+    }
+
+    func restartDaemon() {
+        guard !restartingDaemon else { return }
+        restartingDaemon = true
+        attemptedFDARestart = false
+        statusTask?.cancel()
+        statusError = L("Restarting Indexer…")
+        Task { [weak self] in
+            guard let self else { return }
+            await client.close()
+            await contentClient.close()
+            await statusClient.close()
+            try? await statusClient.restartDaemon()
+            restartingDaemon = false
+            refreshStatus()
+            run(immediate: true)
         }
     }
 

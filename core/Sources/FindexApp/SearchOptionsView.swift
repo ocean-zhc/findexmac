@@ -114,10 +114,16 @@ struct DiskIndexIndexStatusView: View {
             }
             Text(L("Names cover accessible disks; meaning search uses your Findex folders. Protected folders are skipped without Full Disk Access. Text coverage follows DiskIndex’s file-size and Git-ignore rules."))
                 .font(.system(size: 11)).foregroundStyle(.secondary)
-            Button(L("Open Privacy Settings…")) {
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                    NSWorkspace.shared.open(url)
+            HStack(spacing: 8) {
+                Button(L("Open Privacy Settings…")) {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                        NSWorkspace.shared.open(url)
+                    }
                 }
+                Button(search.restartingDaemon ? L("Restarting Indexer…") : L("Restart Indexer")) {
+                    search.restartDaemon()
+                }
+                .disabled(search.restartingDaemon)
             }
             if let helper = DiskIndexClient.resolveExecutable() {
                 Button(L("Show DiskIndex Helper")) { NSWorkspace.shared.activateFileViewerSelecting([helper]) }

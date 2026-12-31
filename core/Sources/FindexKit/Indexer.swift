@@ -152,7 +152,17 @@ public final class Indexer {
         return summary
     }
 
-    // MARK: Run
+    private let docChunkCache = DocChunkCache()
+
+    /// Directory-scoped incremental sync for watcher bursts: avoids recrawling the whole root tree.
+    public func sync(changedDirectories: [URL], roots: [URL]) throws -> SyncSummary {
+        let rootPaths = Set(roots.map { $0.standardizedFileURL.path })
+        let scopedDirs = changedDirectories.map(\.standardizedFileURL).filter { dir in
+            rootPaths.contains(where: { dir.path == $0 || FolderSelection.isInside(dir.path, $0) })
+        }
+        guard !scopedDirs.isEmpty else { return try sync(roots) }
+        return try sync(scopedDirs)
+    }
 
     /// Processes pending files, screenshots first, newest first (`only`: just these files). Long PDFs and documents get
     /// their first step (`IndexOptions.pdfStep` pages, `docStep` chunks) and stay `partial` for `finishLongFiles`.
@@ -411,17 +421,18 @@ public final class Indexer {
     private func prepare(_ job: Job) -> PendingBatch {
         let pending = PendingBatch()
         jobsPrepared += 1
-        let (options, folder) = (options, scratch.appendingPathComponent("batch-\(jobsPrepared)"))
+        let (options, folder, chunkCache) = (options, scratch.appendingPathComponent("batch-\(jobsPrepared)"), docChunkCache)
         let kind = job.files.first?.kind
         let transcriber = (kind == .audio || kind == .video) ? activeTranscriber() : nil
         preparing.async {
-            pending.fulfill(Self.prepare(job, options: options, into: folder, transcriber: transcriber))
+            pending.fulfill(Self.prepare(job, options: options, into: folder, transcriber: transcriber, chunkCache: chunkCache))
         }
         return pending
     }
 
     static func prepare(_ job: Job, options: IndexOptions, into folder: URL,
-                        transcriber: (any SpeechTranscriber)? = nil) -> Prepared {
+                        transcriber: (any SpeechTranscriber)? = nil,
+                        chunkCache: DocChunkCache? = nil) -> Prepared {
         let batch = job.files
         var prepared = Prepared(batch: batch, step: job.step, folder: folder)
         let url = URL(fileURLWithPath: batch[0].path)
@@ -432,24 +443,39 @@ public final class Indexer {
             switch batch[0].kind {
             case .image, .screenshot:
                 let screenshot = batch[0].kind == .screenshot
-                var ready: [ReadyImage] = []
-                for (slot, file) in batch.enumerated() {
-                    let url = URL(fileURLWithPath: file.path)
+                final class ImageBatchResults: @unchecked Sendable {
+                    let lock = NSLock()
+                    var readyList: [(Int, ReadyImage)] = []
+                    var outcomes: [Int: Outcome] = [:]
+                }
+                let results = ImageBatchResults()
+                let count = batch.count
+                DispatchQueue.concurrentPerform(iterations: count) { slot in
+                    let file = batch[slot]
+                    let fileURL = URL(fileURLWithPath: file.path)
                     startReading(file.path)
                     do {
-                        let image = try ImageExtractor.prepare(url, maxPixel: screenshot ? 1536 : 1024,
+                        let image = try ImageExtractor.prepare(fileURL, maxPixel: screenshot ? 1536 : 1024,
                                                                minSide: options.minImageSide, to: folder,
                                                                png: screenshot)
-                        let ocr = OCR.text(ofImageAt: url)
-                        ready.append(ReadyImage(slot: slot, image: image, ocr: ocr))
+                        let ocr = OCR.text(ofImageAt: fileURL)
+                        results.lock.withLock { results.readyList.append((slot, ReadyImage(slot: slot, image: image, ocr: ocr))) }
                     } catch let error as ExtractError {
-                        if case .tooSmall = error {
-                            prepared.outcomes[slot] = Outcome(state: "skipped", detail: "\(error)")
-                        } else {
-                            prepared.outcomes[slot] = Outcome(state: "failed", detail: "\(error)")
+                        results.lock.withLock {
+                            if case .tooSmall = error {
+                                results.outcomes[slot] = Outcome(state: "skipped", detail: "\(error)")
+                            } else {
+                                results.outcomes[slot] = Outcome(state: "failed", detail: "\(error)")
+                            }
+                        }
+                    } catch {
+                        results.lock.withLock {
+                            results.outcomes[slot] = Outcome(state: "failed", detail: "\(error)")
                         }
                     }
                 }
+                let ready = results.readyList.sorted { $0.0 < $1.0 }.map(\.1)
+                for (k, v) in results.outcomes { prepared.outcomes[k] = v }
                 prepared.payload = .images(screenshot: screenshot, ready: ready)
             case .pdf:
                 // Long PDFs (books) get their first pages now and the rest after everything else.
@@ -461,12 +487,29 @@ public final class Indexer {
                 }, minText: options.minPageText, renderPixels: 1400, to: folder)
                 prepared.payload = .pdf(pages: read.pages, read: wanted, total: read.total, title: read.title)
             case .doc:
-                // The chunks are cut the same way every time, so a later step goes on where the last one stopped.
-                let text = try DocExtractor.text(of: url)
-                let chunks = DocExtractor.chunks(text, limit: options.maxChunks + 1)
-                let read = (job.step ?? 0..<options.docStep).clamped(to: 0..<min(chunks.count, options.maxChunks))
-                prepared.payload = .doc(chunks: Array(chunks[read]), read: read, total: chunks.count,
-                                        characters: text.count)
+                // Cache parsed & chunked long docs across consecutive `finishLongFiles` steps
+                // to turn O(N^2) repeated ZIP/XML decompression + regex cleaning into O(N).
+                let fileID = batch[0].id
+                let cached = chunkCache?.get(fileID: fileID)
+                let allChunks: [String]
+                let characters: Int
+                if let cached {
+                    allChunks = cached.chunks
+                    characters = cached.characters
+                } else {
+                    let text = try DocExtractor.text(of: url)
+                    allChunks = DocExtractor.chunks(text, limit: options.maxChunks + 1)
+                    characters = text.count
+                    if job.step != nil || allChunks.count > options.docStep {
+                        chunkCache?.set(fileID: fileID, chunks: allChunks, characters: characters)
+                    }
+                }
+                let read = (job.step ?? 0..<options.docStep).clamped(to: 0..<min(allChunks.count, options.maxChunks))
+                if read.upperBound >= min(allChunks.count, options.maxChunks) {
+                    chunkCache?.clear(fileID: fileID)
+                }
+                prepared.payload = .doc(chunks: Array(allChunks[read]), read: read, total: allChunks.count,
+                                        characters: characters)
             case .audio:
                 let (window, hop) = (options.audioWindow, options.audioHop)
                 let title = url.deletingPathExtension().lastPathComponent
@@ -488,13 +531,9 @@ public final class Indexer {
                 prepared.payload = .audio(pieces: pieces, duration: duration, transcript: transcript)
             case .video:
                 let (interval, window, hop) = (options.frameInterval, options.audioWindow, options.audioHop)
-                let (frames, duration, hasAudio) = try runBlocking {
-                    try await VideoExtractor.keyframes(of: url, every: interval, maxPixel: 1024, to: folder)
-                }
-                var transcript: TranscriptResult?
-                let sound: [MediaPiece]
-                if hasAudio {
-                    let title = url.deletingPathExtension().lastPathComponent
+                let title = url.deletingPathExtension().lastPathComponent
+                let (frames, duration, sound, transcript) = try runBlocking {
+                    async let videoTask = VideoExtractor.keyframes(of: url, every: interval, maxPixel: 1024, to: folder)
                     let streamBox = StreamBox(try? transcriber?.startStream(contextTitle: title))
                     let callback: (@Sendable ([Float]) -> Void)?
                     if streamBox.stream != nil {
@@ -502,16 +541,23 @@ public final class Indexer {
                     } else {
                         callback = nil
                     }
-                    sound = try runBlocking {
-                        #if canImport(AVFoundation)
-                        try await AudioExtractor.windows(of: url, window: window, hop: hop, to: folder, onPCMFloat: callback)
-                        #else
-                        try await AudioExtractor.windows(of: url, window: window, hop: hop, to: folder)
-                        #endif
-                    }.pieces
-                    transcript = try? streamBox.stream?.finish()
-                } else {
-                    sound = []
+                    #if canImport(AVFoundation)
+                    async let audioTask = AudioExtractor.windows(of: url, window: window, hop: hop, to: folder, onPCMFloat: callback)
+                    let (f, dur, hasAudio) = try await videoTask
+                    if hasAudio {
+                        let audioPieces = (try? await audioTask.pieces) ?? []
+                        let tr = try? streamBox.stream?.finish()
+                        return (f, dur, audioPieces, tr)
+                    } else {
+                        _ = try? streamBox.stream?.finish()
+                        return (f, dur, [MediaPiece](), nil as TranscriptResult?)
+                    }
+                    #else
+                    let (f, dur, hasAudio) = try await videoTask
+                    let audioPieces = hasAudio ? (try await AudioExtractor.windows(of: url, window: window, hop: hop, to: folder)).pieces : []
+                    let tr = try? streamBox.stream?.finish()
+                    return (f, dur, audioPieces, tr)
+                    #endif
                 }
                 prepared.payload = .video(frames: frames, sound: sound, duration: duration, transcript: transcript)
             case .code:
@@ -807,4 +853,36 @@ private final class StreamBox: @unchecked Sendable {
     let stream: (any TranscriptStream)?
     init(_ stream: (any TranscriptStream)?) { self.stream = stream }
     func push(_ samples: [Float]) { stream?.push(samples) }
+}
+
+final class DocChunkCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fileID: Int64 = -1
+    private var chunks: [String] = []
+    private var characters = 0
+
+    func get(fileID: Int64) -> (chunks: [String], characters: Int)? {
+        lock.withLock {
+            guard self.fileID == fileID else { return nil }
+            return (chunks, characters)
+        }
+    }
+
+    func set(fileID: Int64, chunks: [String], characters: Int) {
+        lock.withLock {
+            self.fileID = fileID
+            self.chunks = chunks
+            self.characters = characters
+        }
+    }
+
+    func clear(fileID: Int64) {
+        lock.withLock {
+            if self.fileID == fileID {
+                self.fileID = -1
+                self.chunks = []
+                self.characters = 0
+            }
+        }
+    }
 }

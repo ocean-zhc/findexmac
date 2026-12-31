@@ -86,9 +86,17 @@ extension Engine {
         let (url, words) = (row.url, row.foundWords + row.terms)
         Task {
             let found = await Task.detached(priority: .userInitiated) { () -> String? in
-                // The PDF's own text, as Preview will search it (not the index's, which may come from OCR).
+                // Bounded landmark search: check only target page + small neighbor window to avoid
+                // freezing Enter on 800-page PDFs (150ms budget before opening directly).
                 guard let document = PDFDocument(url: url), document.pageCount >= page else { return nil }
-                let texts = (0..<page).map { document.page(at: $0)?.string ?? "" }
+                let deadline = Date().addingTimeInterval(0.15)
+                let windowStart = max(0, page - 11)
+                let windowEnd = min(document.pageCount, page)
+                var texts = [String](repeating: "", count: page)
+                for idx in windowStart..<windowEnd {
+                    if Date() >= deadline { return nil }
+                    texts[idx] = document.page(at: idx)?.string ?? ""
+                }
                 return Landmark.find(page: page, texts: texts, words: words)
             }.value
             Opener.open(row, searching: found)

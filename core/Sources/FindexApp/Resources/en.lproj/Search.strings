@@ -248,5 +248,17 @@
 "partly read so far" = "partly read so far";
 "the code" = "the code";
 "↩ %@   ⌘↩ Reveal   ␣ Quick Look%@   ⌘C Copy" = "↩ %@   ⌘↩ Reveal   ␣ Quick Look%@   ⌘C Copy";
+"View Mode" = "View Mode";
+"Auto" = "Auto";
+"List" = "List";
+"Grid" = "Grid";
+"Full Disk Access is not granted — ~/Documents, ~/Desktop, and ~/Downloads are skipped." = "Full Disk Access is not granted — ~/Documents, ~/Desktop, and ~/Downloads are skipped.";
+"Restart Indexer" = "Restart Indexer";
+"Restarting Indexer…" = "Restarting Indexer…";
+"Dismiss" = "Dismiss";
+"Apps" = "Apps";
+"Matching Results" = "Matching Results";
+"Launch" = "Launch";
+"No matching apps" = "No matching apps";
 "↩ %@%@   ⌘↩ Reveal   ␣ Quick Look   ⌘C Copy" = "↩ %@%@   ⌘↩ Reveal   ␣ Quick Look   ⌘C Copy";
 "⌘F Search · ⌘R Refresh · ↑↓ Select · ↩ Open · ⌘↩ Reveal · ⌘Y Quick Look · ⌘C Copy file · ⌥⌘C Copy path" = "⌘F Search · ⌘R Refresh · ↑↓ Select · ↩ Open · ⌘↩ Reveal · ⌘Y Quick Look · ⌘C Copy file · ⌥⌘C Copy path";

@@ -1,7 +1,7 @@
 # Findex（寻迹）项目规则
 
 ## 仓库结构
-- `core/`：macOS 桌面主应用（Swift Package `FindexCore`，含 `FindexKit` / `FindexApp` / `findex-engine`）与 Liquid Glass Tauri 壳（`core/shell/`），构建脚本为 `core/build.sh` 与 `core/scripts/package-macos-shell.sh`，产物输出至 `core/build.noindex/`。
+- `core/`：macOS 唯一旗舰为原生 Swift 桌面主应用（Swift Package `FindexCore`，含 `FindexKit` / `FindexApp` / `findex-engine`），支持 macOS 26+ 原生 Liquid Glass；构建与 DMG 打包脚本为 `core/build.sh` 与 `core/scripts/package-macos.sh`，产物输出至 `core/build.noindex/`。`core/shell/` 与 `core/scripts/package-macos-shell.sh` 仅保留用于 Windows/Linux 跨平台与遗留参考。
 - `indexer/`：配套 Rust 全盘文件名与正文 Trigram 检索引擎（`findex-index`）。
 
 ## 工作与安全约定

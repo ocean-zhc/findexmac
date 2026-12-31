@@ -66,32 +66,47 @@ enum DocExtractor {
         return try String(contentsOf: url, encoding: .isoLatin1)
     }
 
+    private static let htmlDropPatterns: [NSRegularExpression] = [
+        #"(?is)<script\b.*?</script\s*>"#,
+        #"(?is)<style\b.*?</style\s*>"#,
+        #"(?s)<!--.*?-->"#,
+        #"(?is)<head\b.*?</head\s*>"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+    private static let htmlBreakPattern = try! NSRegularExpression(pattern: #"(?i)<(br|/p|/div|/li|/h[1-6]|/tr|/section|/article)\b[^>]*>"#)
+    private static let htmlTagPattern = try! NSRegularExpression(pattern: #"<[^>]+>"#)
+    private static let htmlEntityPattern = try! NSRegularExpression(pattern: "&#(x[0-9a-fA-F]+|[0-9]+);")
+    private static let spacesPattern = try! NSRegularExpression(pattern: #"[ \t]+"#)
+    private static let newlineSpacesPattern = try! NSRegularExpression(pattern: #"\s*\n\s*"#)
+    private static let chunkSpacesPattern = try! NSRegularExpression(pattern: "[ \t\u{00A0}]+")
+    private static let chunkBlankLinesPattern = try! NSRegularExpression(pattern: #"\n\s*\n\s*\n+"#)
+    private static let excerptSpacesPattern = try! NSRegularExpression(pattern: #"\s+"#)
+
+    private static func replace(_ regex: NSRegularExpression, in text: String, with template: String) -> String {
+        regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: template)
+    }
+
     /// Good enough for search: drops scripts, styles and comments, turns block ends into line breaks, strips the
     /// remaining tags, and decodes common entities.
     static func plainText(fromHTML html: String) -> String {
         var text = html
-        for pattern in [#"(?is)<script\b.*?</script\s*>"#, #"(?is)<style\b.*?</style\s*>"#, #"(?s)<!--.*?-->"#,
-                        #"(?is)<head\b.*?</head\s*>"#] {
-            text = text.replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
+        for pattern in htmlDropPatterns {
+            text = replace(pattern, in: text, with: " ")
         }
-        text = text.replacingOccurrences(of: #"(?i)<(br|/p|/div|/li|/h[1-6]|/tr|/section|/article)\b[^>]*>"#,
-                                         with: "\n", options: .regularExpression)
-        text = text.replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
+        text = replace(htmlBreakPattern, in: text, with: "\n")
+        text = replace(htmlTagPattern, in: text, with: " ")
         let entities = ["&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"", "&#39;": "'",
                         "&apos;": "'", "&mdash;": "—", "&ndash;": "–", "&hellip;": "…"]
         for (entity, character) in entities { text = text.replacingOccurrences(of: entity, with: character) }
         text = decodeNumericEntities(text)
-        return text.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"\s*\n\s*"#, with: "\n", options: .regularExpression)
+        return replace(newlineSpacesPattern, in: replace(spacesPattern, in: text, with: " "), with: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func decodeNumericEntities(_ text: String) -> String {
         guard text.contains("&#") else { return text }
-        let pattern = try! NSRegularExpression(pattern: "&#(x[0-9a-fA-F]+|[0-9]+);")
         var result = ""
         var last = text.startIndex
-        for match in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+        for match in htmlEntityPattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
             guard let range = Range(match.range, in: text), let codeRange = Range(match.range(at: 1), in: text)
             else { continue }
             let code = text[codeRange]
@@ -105,11 +120,9 @@ enum DocExtractor {
 
     /// Splits text into ~`size`-character pieces (~450 tokens) that overlap a little, breaking at whitespace.
     static func chunks(_ text: String, size: Int = 1800, overlap: Int = 200, limit: Int) -> [String] {
-        let clean = text
-            // A plain string, so Swift puts the real tab and no-break space in the class: ICU doesn't read \u{…}, and
-            // an invalid pattern leaves the text as it is on macOS but empties it on Linux (found by the port).
-            .replacingOccurrences(of: "[ \t\u{00A0}]+", with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"\n\s*\n\s*\n+"#, with: "\n\n", options: .regularExpression)
+        // A plain string, so Swift puts the real tab and no-break space in the class: ICU doesn't read \u{…}, and
+        // an invalid pattern leaves the text as it is on macOS but empties it on Linux (found by the port).
+        let clean = replace(chunkBlankLinesPattern, in: replace(chunkSpacesPattern, in: text, with: " "), with: "\n\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         var chunks: [String] = []
         var start = clean.startIndex
@@ -133,10 +146,12 @@ enum DocExtractor {
 }
 
 /// One line, at most `limit` characters: for result lists.
+private let excerptWhitespaceRegex = try! NSRegularExpression(pattern: #"\s+"#)
 func excerpt(_ text: String, limit: Int = 240) -> String {
     // Only the start is shown, so only the start is cleaned up (a page or a chunk can be thousands of characters).
     let start = text.prefix(limit * 8)
-    let line = String(start).replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+    let raw = String(start)
+    let line = excerptWhitespaceRegex.stringByReplacingMatches(in: raw, range: NSRange(raw.startIndex..., in: raw), withTemplate: " ")
         .trimmingCharacters(in: .whitespaces)
     return line.count > limit || start.endIndex < text.endIndex ? String(line.prefix(limit)) + "…" : line
 }

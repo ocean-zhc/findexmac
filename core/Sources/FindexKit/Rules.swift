@@ -152,10 +152,17 @@ public enum Rules {
     }
 
     static func skipReason(forFolder url: URL, home: String, excluded: [String]) -> String? {
+        if let reason = skipReasonWithoutCacheTag(forFolder: url, home: home, excluded: excluded) { return reason }
+        if isCacheDirectory(url) { return "cache folder" }
+        return nil
+    }
+
+    /// Same checks as `skipReason` without probing `CACHEDIR.TAG` on disk (used by `getattrlistbulk` crawl
+    /// which already saw directory entries in memory).
+    static func skipReasonWithoutCacheTag(forFolder url: URL, home: String, excluded: [String]) -> String? {
         let name = url.lastPathComponent
         if skippedFolderNames.contains(name) { return "developer folder" }
         if name.hasSuffix(".noindex") { return ".noindex folder" }
-        if isCacheDirectory(url) { return "cache folder" }
         if url.path == home + "/Library" { return "~/Library" }
         if excluded.contains(where: { url.path == $0 || url.path.hasPrefix($0 + "/") }) { return "excluded folder" }
         return nil

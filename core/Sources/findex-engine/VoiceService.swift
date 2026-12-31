@@ -170,13 +170,13 @@ final class VoiceService: @unchecked Sendable {
             let count = Int(converted.frameLength)
             let samples = Array(UnsafeBufferPointer(start: channel, count: count))
 
-            var sumSq: Float = 0
-            for s in samples { sumSq += s * s }
-            let rms = min(1.0, sqrt(sumSq / Float(max(1, count))) * 4.5)
-            self.maybeEmitLevel(rms)
-
+            // Keep the CoreAudio real-time tap lock-free and JSON-free: compute RMS and emit on recognitionQueue.
             self.recognitionQueue.async { [weak self] in
                 guard let self else { return }
+                var sumSq: Float = 0
+                for s in samples { sumSq += s * s }
+                let rms = min(1.0, sqrt(sumSq / Float(max(1, count))) * 4.5)
+                self.maybeEmitLevel(rms)
                 let active: TinyASRLiveSession? = self.lock.withLock {
                     guard self.listening, self.sessionGeneration == gen else { return nil }
                     self.lastActivity = Date()
@@ -301,18 +301,29 @@ final class VoiceService: @unchecked Sendable {
         outputLock.withLock { emit(fields) }
     }
 
-    private func idleWatch() {
-        while true {
-            Thread.sleep(forTimeInterval: 2)
-            let shouldExit = lock.withLock {
-                !listening && Date().timeIntervalSince(lastActivity) > idleTimeout
+    private let idleQueue = DispatchQueue(label: "Findex.voice.idle", qos: .utility)
+    private var idleTimer: DispatchWorkItem?
+
+    private func scheduleIdleCheck() {
+        idleTimer?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let shouldExit = self.lock.withLock {
+                !self.listening && Date().timeIntervalSince(self.lastActivity) > self.idleTimeout
             }
             if shouldExit {
-                engine.close()
-                writeEvent(["event": "exit", "reason": "idle"])
+                self.engine.close()
+                self.writeEvent(["event": "exit", "reason": "idle"])
                 exit(0)
             }
+            self.scheduleIdleCheck()
         }
+        idleTimer = item
+        idleQueue.asyncAfter(deadline: .now() + max(5, min(idleTimeout, 30)), execute: item)
+    }
+
+    private func idleWatch() {
+        scheduleIdleCheck()
     }
 }
 

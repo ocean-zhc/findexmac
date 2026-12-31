@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 
-const MAGIC: &[u8; 8] = b"FSIDX014";
+const MAGIC: &[u8; 8] = b"FSIDX015";
 
 #[derive(Clone, Copy)]
 enum Sec {
@@ -633,10 +633,53 @@ impl Index {
     }
 
     /// The folders holding a regular file called `name`. (A name is stored
-    /// once: its id is found first, then the entries that carry it.)
+    /// once: its id is found via bitmaps first, then the entries that carry it.)
     pub fn holding(&self, name: &[u8]) -> Vec<Vec<u8>> {
         let (info, len) = (self.name_info(), NameInfo::of(name, 0).len);
-        let Some(id) = (0..self.u).find(|&k| info[k].len == len && *self.uname(k as u32) == *name) else { return Vec::new() };
+        let has_file = self.bitmap(BM_HAS_FILE);
+        let mut filters: Vec<[&[u64]; 2]> = Vec::new();
+        let mut seen = 0u64;
+        for &b in name {
+            let bit = char_bit(b);
+            if seen & bit == 0 {
+                seen |= bit;
+                let c = bit.trailing_zeros() as usize;
+                filters.push([self.bitmap(BM_FIRST + c), self.bitmap(BM_SECOND + c)]);
+            }
+        }
+        let cjk = cjk_hashes(name);
+        let mut id = None;
+        'outer: for w in 0..self.words {
+            let mut m = has_file[w];
+            if m == 0 {
+                continue;
+            }
+            for &[a, b] in &filters {
+                m &= a[w] | b[w];
+                if m == 0 {
+                    continue 'outer;
+                }
+            }
+            let mut cm = cjk;
+            while cm != 0 {
+                let bit = cm.trailing_zeros() as usize;
+                cm &= cm - 1;
+                m &= self.bitmap(BM_CJK + bit)[w];
+                if m == 0 {
+                    continue 'outer;
+                }
+            }
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let k = w * 64 + bit;
+                if k < self.u && info[k].len == len && *self.uname(k as u32) == *name {
+                    id = Some(k);
+                    break 'outer;
+                }
+            }
+        }
+        let Some(id) = id else { return Vec::new() };
         let (mut path, mut out) = (Vec::new(), Vec::new());
         for i in self.ents(id as u32).map(|i| i as usize).filter(|&i| self.kind(i) & 3 == KIND_FILE) {
             self.path(i, &mut path);
@@ -731,20 +774,28 @@ impl Index {
         parent[0] = 0;
         drop(dir_of);
 
-        // Intern names in entry order.
+        // Intern names in entry order, tracking whether each name appears on a file or directory.
         let mut ids: HashMap<&[u8], u32, Fx> = HashMap::with_capacity_and_hasher(n / 3, Fx);
         let mut ent_name = vec![0u32; n];
         let mut uoff = vec![0u32];
         let mut unames: Vec<u8> = Vec::with_capacity(names.len() / 2);
+        let mut name_kinds: Vec<u8> = Vec::with_capacity(n / 3);
         for i in 0..n {
             let nm = &names[name_off[i] as usize..][..name_len[i] as usize];
             let next = ids.len() as u32;
             let id = *ids.entry(nm).or_insert_with(|| {
                 unames.extend_from_slice(nm);
                 uoff.push(unames.len() as u32);
+                name_kinds.push(0);
                 next
             });
             ent_name[i] = id;
+            let k = kind[i] & 3;
+            if k == KIND_FILE {
+                name_kinds[id as usize] |= 1;
+            } else if k == KIND_DIR {
+                name_kinds[id as usize] |= 2;
+            }
         }
         let u = ids.len();
         drop(ids);
@@ -763,11 +814,20 @@ impl Index {
         let mut by_block = vec![0u64; words * NBITMAPS];
         by_block.par_chunks_mut(NBITMAPS).enumerate().for_each(|(w, out)| {
             for k in w * 64..(w * 64 + 64).min(u) {
+                let bit = 1u64 << (k % 64);
                 for b in name_bitmaps(&unames[uoff[k] as usize..uoff[k + 1] as usize]) {
-                    out[b] |= 1 << (k % 64);
+                    out[b] |= bit;
+                }
+                let nk = name_kinds[k];
+                if nk & 1 != 0 {
+                    out[BM_HAS_FILE] |= bit;
+                }
+                if nk & 2 != 0 {
+                    out[BM_HAS_DIR] |= bit;
                 }
             }
         });
+        drop(name_kinds);
         let mut ubits = vec![0u64; words * NBITMAPS];
         ubits.par_chunks_mut(words).enumerate().for_each(|(b, out)| {
             for (w, o) in out.iter_mut().enumerate() {
@@ -959,24 +1019,21 @@ impl Index {
         self.map.len()
     }
 
-    /// Fault in the arrays every query scans so the first one is fast; the
-    /// rest (sizes, mtimes, dir tables) page in on demand.
+    /// Advise the OS to read ahead the hot sections asynchronously, then build
+    /// the small lookup tables in parallel so searches after restart or
+    /// compaction stay sub-millisecond.
     pub fn prefault(&self) {
-        let mut sum = 0u8;
-        for s in [Sec::NameBits, Sec::NameBase, Sec::NameOff, Sec::Names, Sec::EntName, Sec::Kind, Sec::Parent, Sec::ParentRank, Sec::ParentMap] {
-            let start = self.off[s as usize];
-            let end = self.off.get(s as usize + 1).copied().unwrap_or(self.map.len());
-            for i in (start..end).step_by(16 * 1024) {
-                sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(self.map.as_ptr().add(i)) });
+        let start = self.off[Sec::NameBits as usize];
+        let end = self.off.get(Sec::ParentMap as usize + 1).copied().unwrap_or(self.map.len());
+        if end > start {
+            unsafe {
+                libc::madvise(self.map.as_ptr().add(start) as *mut libc::c_void, end - start, libc::MADV_WILLNEED);
             }
         }
-        std::hint::black_box(sum);
-        // Built here rather than by the first search that needs them (~5
-        // ms each), which after a compaction would be the next keystroke.
-        self.class_counts();
-        self.top_prior();
-        self.by_key();
-        self.memo_plan();
+        rayon::join(
+            || rayon::join(|| { self.class_counts(); }, || { self.top_prior(); }),
+            || rayon::join(|| { self.by_key(); }, || { self.memo_plan(); }),
+        );
     }
 }
 
@@ -1308,19 +1365,68 @@ pub const BM_APP: usize = BM_DOT + 1;
 /// Names with this char class at least twice: a token with a class twice
 /// can only match those (with a typo, it may lose one).
 pub const BM_DOUBLE: usize = BM_APP + 1;
-pub const NBITMAPS: usize = BM_DOUBLE + CLASSES;
+/// Names that have at least one file entry / at least one directory entry.
+/// Enables `ranked` and `spread` fast paths even when filtering by `kind:file` or `kind:dir`.
+pub const BM_HAS_FILE: usize = BM_DOUBLE + CLASSES;
+pub const BM_HAS_DIR: usize = BM_HAS_FILE + 1;
+/// 32 hash bitmaps for non-ASCII Unicode code points (CJK / accented / emoji)
+/// so non-ASCII searches no longer collapse to a single bit 39.
+pub const CJK_BITS: usize = 32;
+pub const BM_CJK: usize = BM_HAS_DIR + 1;
+pub const NBITMAPS: usize = BM_CJK + CJK_BITS;
+
+/// 32-bit hash mask of every non-ASCII UTF-8 character in `s`.
+/// Tolerates arbitrary non-UTF-8 bytes in OS filenames by skipping invalid sequences.
+pub fn cjk_hashes(s: &[u8]) -> u32 {
+    if !s.iter().any(|&b| b >= 0x80) {
+        return 0;
+    }
+    let mut mask = 0u32;
+    let mut i = 0;
+    while i < s.len() {
+        let b = s[i];
+        if b < 0x80 {
+            i += 1;
+            continue;
+        }
+        let width = if b & 0xE0 == 0xC0 {
+            2
+        } else if b & 0xF0 == 0xE0 {
+            3
+        } else if b & 0xF8 == 0xF0 {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        if i + width <= s.len()
+            && let Ok(ch_str) = std::str::from_utf8(&s[i..i + width])
+            && let Some(ch) = ch_str.chars().next()
+        {
+            let cp = ch as u32;
+            let h = (cp.wrapping_mul(0x9E37_79B1) >> 27) as usize & (CJK_BITS - 1);
+            mask |= 1u32 << h;
+            i += width;
+        } else {
+            i += 1;
+        }
+    }
+    mask
+}
 
 /// The bitmaps (see `BM_FIRST` and on) a name is in.
 fn name_bitmaps(s: &[u8]) -> impl Iterator<Item = usize> {
     let (a, b) = s.split_at(s.len() / 2);
     let class = |m: u64, base: usize| (0..CLASSES).filter(move |c| m & (1 << c) != 0).map(move |c| base + c);
     let starts = name_mask(s) >> CLASSES;
+    let cjk = cjk_hashes(s);
     class(char_mask(a), BM_FIRST)
         .chain(class(char_mask(b), BM_SECOND))
         .chain((0..23).filter(move |h| starts & (1 << h) != 0).map(|h| BM_START + h))
         .chain(s.first().is_some_and(|&c| c == b'.').then_some(BM_DOT))
         .chain(s.ends_with(b".app").then_some(BM_APP))
         .chain(class(doubled(s), BM_DOUBLE))
+        .chain((0..CJK_BITS).filter(move |h| cjk & (1 << h) != 0).map(|h| BM_CJK + h))
 }
 
 /// The char classes `s` has at least twice.

@@ -8,6 +8,15 @@ enum CodeFolders {
     /// and Downloads are only looked into when they're searched already (macOS would ask first), for the usual names
     /// people keep repos under there.
     static func candidates(searched roots: [URL]) -> [URL] {
+        scanCandidates(searched: roots)
+    }
+
+    /// Off-main LaunchServices/filesystem scan for repo folders.
+    nonisolated static func candidatesAsync(searched roots: [URL]) async -> [URL] {
+        await Task.detached(priority: .utility) { scanCandidates(searched: roots) }.value
+    }
+
+    private nonisolated static func scanCandidates(searched roots: [URL]) -> [URL] {
         if let list = UserDefaults.standard.string(forKey: "codeLocations") {
             return list.split(separator: ":").map { AppSettings.folderURL(String($0)) }
         }
@@ -38,7 +47,7 @@ enum CodeFolders {
     }
 
     /// A repo, or a folder with one in it (one level down).
-    static func holdsCode(_ folder: URL) -> Bool {
+    nonisolated static func holdsCode(_ folder: URL) -> Bool {
         let fm = FileManager.default
         if fm.fileExists(atPath: folder.appendingPathComponent(".git").path) { return true }
         let children = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []

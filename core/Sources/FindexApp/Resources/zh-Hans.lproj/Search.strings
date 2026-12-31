@@ -250,3 +250,15 @@
 "↩ %@   ⌘↩ Reveal   ␣ Quick Look%@   ⌘C Copy" = "↩ %@   ⌘↩ 显示位置   ␣ 快速查看%@   ⌘C 复制";
 "↩ %@%@   ⌘↩ Reveal   ␣ Quick Look   ⌘C Copy" = "↩ %@%@   ⌘↩ 显示位置   ␣ 快速查看   ⌘C 复制";
 "⌘F Search · ⌘R Refresh · ↑↓ Select · ↩ Open · ⌘↩ Reveal · ⌘Y Quick Look · ⌘C Copy file · ⌥⌘C Copy path" = "⌘F 搜索 · ⌘R 刷新 · ↑↓ 选择 · ↩ 打开 · ⌘↩ 显示位置 · ⌘Y 快速查看 · ⌘C 复制文件 · ⌥⌘C 复制路径";
+"View Mode" = "视图模式";
+"Auto" = "自动";
+"List" = "列表";
+"Grid" = "画廊";
+"Full Disk Access is not granted — ~/Documents, ~/Desktop, and ~/Downloads are skipped." = "未授予完全磁盘访问权限，已跳过 ~/Documents、~/Desktop 与 ~/Downloads。";
+"Restart Indexer" = "重启索引服务";
+"Restarting Indexer…" = "正在重启索引服务…";
+"Dismiss" = "关闭";
+"Apps" = "应用";
+"Matching Results" = "匹配结果";
+"Launch" = "启动";
+"No matching apps" = "没有找到匹配的应用";

@@ -277,8 +277,8 @@ impl Engine {
         let loading = Index::load(&dir.join("index.bin"));
         let (tx, rx) = std::sync::mpsc::channel();
         let (ctx, crx) = std::sync::mpsc::channel();
-        let content = if owner { Content::open(dir.join("content")) } else { Content::open_shared(dir.join("content")) };
-        let content_ready = AtomicBool::new(!owner || !content.segs.is_empty());
+        let content = Content::empty(dir.join("content"));
+        let content_ready = AtomicBool::new(!owner);
         let shared = Arc::new(Shared {
             live: RwLock::new(None),
             loading: (Mutex::new(loading.is_some()), Condvar::new()),
@@ -304,9 +304,7 @@ impl Engine {
             content_early: Mutex::new(Vec::new()),
             on_change: RwLock::new(Vec::new()),
         });
-        if owner {
-            start_content(&shared);
-        }
+        let _ = owner;
         let s = shared.clone();
         // Starting the stream (loading CoreServices) and faulting a saved
         // index in take ms each: done once searches run on the index as
@@ -341,10 +339,29 @@ impl Engine {
                     }
                 },
             };
-            *s.live.write().unwrap() = Some(live);
+            let old = {
+                let mut g = s.live.write().unwrap();
+                std::mem::replace(&mut *g, Some(live))
+            };
+            drop(old);
             s.early.lock().unwrap().clear();
             *s.loading.0.lock().unwrap() = false;
             s.loading.1.notify_all();
+            // Open the content index asynchronously so Unix socket binding and
+            // first filename searches never wait on scanning segment manifests.
+            let loaded_content = if owner { Content::open(s.dir.join("content")) } else { Content::open_shared(s.dir.join("content")) };
+            let has_segs = !loaded_content.segs.is_empty();
+            let old_content = {
+                let mut g = s.content.write().unwrap();
+                std::mem::replace(&mut *g, loaded_content)
+            };
+            drop(old_content);
+            if has_segs {
+                s.content_ready.store(true, Ordering::Release);
+            }
+            if owner {
+                start_content(&s);
+            }
             if let Some(from) = replay {
                 // (A save from before event ids were stamped: from now.)
                 let from = if owner && from == 0 { fsevents::current_id() } else { from };
@@ -611,14 +628,23 @@ impl Shared {
                 z.seed(&base);
             }
             self.watch(base.event_id);
-            *self.live.write().unwrap() = Some(Live::new(base));
+            let old = {
+                let mut g = self.live.write().unwrap();
+                std::mem::replace(&mut *g, Some(Live::new(base)))
+            };
+            drop(old);
         }
         let cdir = self.dir.join("content");
         let changed = std::fs::metadata(&cdir).and_then(|m| m.modified()).ok();
         let mut seen = self.content_seen.lock().unwrap();
         if changed != *seen {
             *seen = changed;
-            *self.content.write().unwrap() = Content::open_shared(cdir);
+            let opened = Content::open_shared(cdir);
+            let old = {
+                let mut g = self.content.write().unwrap();
+                std::mem::replace(&mut *g, opened)
+            };
+            drop(old);
         }
     }
 }
@@ -978,7 +1004,11 @@ fn compact(shared: &Shared) {
     // (After a failed save the file is older: keep the one just built.)
     let idx = if saved.is_ok() { Index::load(&path).unwrap_or(idx) } else { idx };
     let n = idx.n;
-    *shared.live.write().unwrap() = Some(Live::new(idx));
+    let old = {
+        let mut g = shared.live.write().unwrap();
+        std::mem::replace(&mut *g, Some(Live::new(idx)))
+    };
+    drop(old);
     // Rare enough to afford the lstats: forget cache dirs whose tag is gone.
     if let Some(l) = walk::LAZY.get() {
         l.prune();

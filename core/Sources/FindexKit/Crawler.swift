@@ -78,6 +78,171 @@ public enum Crawler {
             let skips = options.excludedFolders.filter {
                 FolderSelection.isInside($0, root.path) || FolderSelection.isInside($0, real)
             }.flatMap { [$0, FolderSelection.realPath($0)] }
+            #if os(macOS)
+            // High-speed macOS `getattrlistbulk(2)` multi-threaded crawl: single syscall per dir batch,
+            // inline `CACHEDIR.TAG` and `projectMarkers` detection, zero second `readdir`, zero per-file `lstat`.
+            final class FastCrawlState: @unchecked Sendable {
+                let cond = NSCondition()
+                var pending: [String]
+                var active = 0
+                let crawlLock = NSLock()
+                var skipped: [String: Int] = [:]
+                var skippedFolders: [String: Int] = [:]
+                var leftOut: [String: Int] = [:]
+                var projectRoots: Set<String> = []
+                var found: [Candidate] = []
+                var checked = 0
+                var lastUpdate: ContinuousClock.Instant
+                var repos: GitRepos
+
+                init(root: String, repos: GitRepos, lastUpdate: ContinuousClock.Instant) {
+                    self.pending = [root]
+                    self.repos = repos
+                    self.lastUpdate = lastUpdate
+                }
+            }
+            let state = FastCrawlState(root: real, repos: repos, lastUpdate: lastUpdate)
+            let rootPathStr = root.path
+            let baseChecked = checked
+            let workers = max(1, min(4, ProcessInfo.processInfo.activeProcessorCount))
+            DispatchQueue.concurrentPerform(iterations: workers) { _ in
+                while true {
+                    state.cond.lock()
+                    while state.pending.isEmpty && state.active > 0 {
+                        state.cond.wait()
+                    }
+                    guard !state.pending.isEmpty else {
+                        state.cond.unlock()
+                        return
+                    }
+                    let dirPath = state.pending.removeLast()
+                    state.active += 1
+                    state.cond.unlock()
+
+                    var subDirs: [String] = []
+                    var localFound: [Candidate] = []
+                    var localSkipped: [String: Int] = [:]
+                    var localSkippedFolders: [String: Int] = [:]
+                    var isProj = false
+                    var isCache = false
+                    var entryCount = 0
+
+                    if let listing = FileSystem.listDirectoryBulk(dirPath, skipHidden: true) {
+                        entryCount = listing.entries.count
+                        let dirURL = URL(fileURLWithPath: dirPath)
+                        if listing.hasCacheTag && Rules.isCacheDirectory(dirURL) {
+                            isCache = true
+                            localSkippedFolders["cache folder", default: 0] += 1
+                            localSkipped["folders cache folder", default: 0] += 1
+                        } else {
+                            if options.code {
+                                state.crawlLock.withLock { state.repos.enter(dirPath) }
+                            } else if listing.isProjectRoot && dirPath != rootPathStr {
+                                isProj = true
+                            }
+                            for entry in listing.entries {
+                                let url = URL(fileURLWithPath: entry.path)
+                                if entry.isDir {
+                                    let ext = url.pathExtension.lowercased()
+                                    let isBundle = !ext.isEmpty && ((try? url.resourceValues(forKeys: [.isPackageKey]))?.isPackage == true)
+                                    if isBundle {
+                                        let library = ["photoslibrary", "photolibrary"].contains(ext)
+                                        localSkipped[library ? "Photos library" : "app or bundle", default: 0] += 1
+                                        continue
+                                    }
+                                    if let reason = Rules.skipReasonWithoutCacheTag(forFolder: url, home: home, excluded: skips)
+                                        ?? (options.code ? Rules.codeSkipReason(forFolder: url) : nil) {
+                                        localSkippedFolders[reason, default: 0] += 1
+                                        localSkipped["folders " + reason, default: 0] += 1
+                                    } else {
+                                        subDirs.append(entry.path)
+                                    }
+                                    continue
+                                }
+                                let ext = url.pathExtension.lowercased()
+                                if entry.dataless && (ext == "ts" || ext == "mts" || ext == "m2ts") {
+                                    localSkipped["in the cloud, not downloaded", default: 0] += 1
+                                    continue
+                                }
+                                let classification = options.code ? Rules.classifyCode(url, options: options)
+                                    : Rules.classifyFast(url, options: options)
+                                switch classification {
+                                case .ignore:
+                                    localSkipped["other type", default: 0] += 1
+                                case .skip(let reason):
+                                    localSkipped[reason, default: 0] += 1
+                                case .index(let kind):
+                                    guard entry.isRegular else {
+                                        localSkipped["link or special file", default: 0] += 1
+                                        continue
+                                    }
+                                    if entry.dataless {
+                                        localSkipped["in the cloud, not downloaded", default: 0] += 1
+                                        continue
+                                    }
+                                    if options.code {
+                                        let limit = url.pathExtension.lowercased() == "ipynb" ? options.maxNotebookBytes : options.maxCodeBytes
+                                        if entry.size > limit {
+                                            localSkipped["too big to be written by hand", default: 0] += 1
+                                            continue
+                                        }
+                                        let ignored = state.crawlLock.withLock { state.repos.ignores(entry.path) }
+                                        if ignored {
+                                            localSkipped["ignored by git", default: 0] += 1
+                                            continue
+                                        }
+                                    }
+                                    localFound.append(Candidate(path: entry.path, kind: kind, size: entry.size,
+                                                                mtime: entry.mtime, inode: entry.inode, device: entry.device))
+                                }
+                            }
+                        }
+                    }
+
+                    state.crawlLock.withLock {
+                        if isProj { state.projectRoots.insert(dirPath) }
+                        if !isCache {
+                            state.found.append(contentsOf: localFound)
+                        }
+                        for (k, v) in localSkipped {
+                            state.skipped[k, default: 0] += v
+                            state.leftOut[k, default: 0] += v
+                        }
+                        for (k, v) in localSkippedFolders {
+                            state.skippedFolders[k, default: 0] += v
+                        }
+                        if let progress {
+                            state.checked += entryCount
+                            let now = clock.now
+                            if now - state.lastUpdate >= .milliseconds(250) {
+                                progress(CrawlProgress(checked: baseChecked + state.checked, root: rootPathStr))
+                                state.lastUpdate = now
+                            }
+                        }
+                    }
+
+                    state.cond.lock()
+                    state.active -= 1
+                    if !subDirs.isEmpty && !isCache {
+                        state.pending.append(contentsOf: subDirs)
+                    }
+                    state.cond.broadcast()
+                    state.cond.unlock()
+                }
+            }
+            repos = state.repos
+            checked += state.checked
+            lastUpdate = state.lastUpdate
+            projectRoots.formUnion(state.projectRoots)
+            for (k, v) in state.skipped { report.skipped[k, default: 0] += v }
+            for (k, v) in state.skippedFolders { report.skippedFolders[k, default: 0] += v }
+            for (k, v) in state.leftOut { report.leftOut[root.path, default: [:]][k, default: 0] += v }
+            for c in state.found where foundRoot[c.path] == nil {
+                foundRoot[c.path] = root.path
+                found.append(c)
+            }
+            continue
+            #else
             #if os(Windows)
             guard let walker = FileSystem.walk(root) else { continue }
             #else
@@ -167,6 +332,7 @@ public enum Crawler {
                     visit(url)
                 }
             }
+            #endif
         }
 
         // Inside a code project only screenshots count (assets, fixtures and datasets don't).

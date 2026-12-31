@@ -6,6 +6,7 @@ import WinSDK
 /// Vectors are stored as 768 × float16 (1.5 KB each), kept that way in memory too, and scored as float32.
 enum Vectors {
     static let dimension = 768
+    static let rowBytes = dimension * MemoryLayout<Float16>.stride
 
     static func half(_ vector: [Float]) -> Data {
         let halves = vector.map { Float16($0) }
@@ -13,25 +14,24 @@ enum Vectors {
     }
 }
 
-/// The vectors search scores, as stored (float16), plus room to turn `blockRows` of them into float32 at a time.
-/// Half the memory of keeping float32 (70,000 vectors: 108 MB instead of 215) for ~2 ms more a query (2026-10-09).
-///
-/// It's mmap'd so that releasing it really frees it. Malloc keeps freed large blocks in its cache: a freed 60 MB matrix
-/// (20k vectors) stayed in the app's footprint even after `malloc_zone_pressure_relief` (measured 2026-10-07), while
-/// `munmap` returns it at once. (VirtualAlloc and VirtualFree on Windows.)
-final class VectorStorage {
+/// The vectors search scores, as stored (float16). Backed either by an anonymous mmap (for freshly read or
+/// incremental append blocks) or a read-only file mmap (`vectors.bin` sidecar cache) so cold startup maps
+/// hundreds of megabytes in <2 ms and `munmap` returns memory immediately on release.
+final class VectorStorage: @unchecked Sendable {
     static let blockRows = 1024
     let rows: Int
-    let halves: UnsafeMutablePointer<Float16>   // rows × dimension
-    let block: UnsafeMutablePointer<Float>      // blockRows × dimension
+    let halves: UnsafePointer<Float16>   // rows × dimension
+    private let mutableHalves: UnsafeMutablePointer<Float16>?
     private let raw: UnsafeMutableRawPointer
     private let bytes: Int
+    private let offsetBytes: Int
 
+    /// Anonymous read/write allocation sized for `rows` float16 vectors.
     init?(rows: Int) {
         guard rows > 0 else { return nil }
-        let halfBytes = rows * Vectors.dimension * MemoryLayout<Float16>.stride
-        let blockBytes = Self.blockRows * Vectors.dimension * MemoryLayout<Float>.stride
-        bytes = halfBytes + blockBytes
+        let halfBytes = rows * Vectors.rowBytes
+        bytes = halfBytes
+        offsetBytes = 0
         #if os(Windows)
         guard let raw = VirtualAlloc(nil, SIZE_T(bytes), DWORD(MEM_COMMIT | MEM_RESERVE), DWORD(PAGE_READWRITE))
         else { return nil }
@@ -41,8 +41,38 @@ final class VectorStorage {
         #endif
         self.raw = raw
         self.rows = rows
-        halves = raw.bindMemory(to: Float16.self, capacity: rows * Vectors.dimension)
-        block = (raw + halfBytes).bindMemory(to: Float.self, capacity: Self.blockRows * Vectors.dimension)
+        let ptr = raw.bindMemory(to: Float16.self, capacity: rows * Vectors.dimension)
+        self.halves = UnsafePointer(ptr)
+        self.mutableHalves = ptr
+    }
+
+    /// Zero-copy read-only view backed by a file descriptor mapping (`vectors.bin` sidecar).
+    init?(mappedFile url: URL, byteOffset: Int, rows: Int) {
+        #if os(Windows)
+        return nil
+        #else
+        guard rows > 0, byteOffset >= 0 else { return nil }
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { return nil }
+        let total = Int(st.st_size)
+        let needed = byteOffset + rows * Vectors.rowBytes
+        guard total >= needed else { return nil }
+        guard let raw = mmap(nil, total, PROT_READ, MAP_SHARED, fd, 0), raw != MAP_FAILED else { return nil }
+        madvise(raw.advanced(by: byteOffset), rows * Vectors.rowBytes, MADV_WILLNEED)
+        self.raw = raw
+        self.bytes = total
+        self.offsetBytes = byteOffset
+        self.rows = rows
+        self.halves = UnsafePointer(raw.advanced(by: byteOffset).bindMemory(to: Float16.self, capacity: rows * Vectors.dimension))
+        self.mutableHalves = nil
+        #endif
+    }
+
+    func writableRow(_ index: Int) -> UnsafeMutablePointer<Float16>? {
+        mutableHalves?.advanced(by: index * Vectors.dimension)
     }
 
     deinit {

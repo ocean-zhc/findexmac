@@ -339,14 +339,6 @@ enum DebugHooks {
                     return "Search \(search.mode.rawValue): \(rows.count) merged results, sources [\(sources)]"
                         + ", more \(search.next != nil), selected \(app.searchWindow.selectedResult?.name ?? "none"), error \(search.error ?? "none")"
                 }
-            case "settings" where parts.count > 1 && parts[1] == "addcode":
-                app.showSettings(.code)
-                app.settingsWindow.addCodeFolders()
-                let sheet = app.settingsWindow.codeSheet
-                choices = { sheet.choices }
-                loaded = { app.settingsWindow.state.isLoaded && sheet.choices?.estimatesDone ?? false }
-                draw = { try sheet.snapshot(to: $0) }
-                close = { sheet.end() }
             case "settings" where parts.count > 1 && parts[1] == "add":
                 app.showSettings(.folders)
                 app.settingsWindow.addFolders()
@@ -367,13 +359,9 @@ enum DebugHooks {
                 if parts.count > 1, let step = OnboardingState.Step.allCases.first(where: { "\($0)" == parts[1] }) {
                     onboarding.state.go(to: step)
                 }
-                if onboarding.state.step == .code, defaults.bool(forKey: "debugSearchCode") {
-                    onboarding.state.searchCode = true
-                }
                 choices = {
                     switch onboarding.state.step {
                     case .folders: onboarding.state.folders
-                    case .code: onboarding.state.searchCode ? onboarding.state.codeFolders : nil
                     default: nil
                     }
                 }
@@ -437,12 +425,6 @@ enum DebugHooks {
                             let settings = app.model.settings
                             log("debug: added; folders \(settings.roots.map { tildePath($0.path) }) · skipping "
                                 + "\(settings.excludedFolders.map { tildePath($0.path) })")
-                        }
-                        if defaults.bool(forKey: "debugAdd"), app.settingsWindow.codeSheet.isOpen {
-                            app.settingsWindow.codeSheet.add()
-                            let settings = app.model.settings
-                            log("debug: added; code folders \(settings.codeRoots.map { tildePath($0.path) }) · "
-                                + "skipping \(settings.codeExcluded.map { tildePath($0.path) })")
                         }
                         press(keys, app, describe: describeState) {
                             if defaults.bool(forKey: "debugCloseWindow") {
@@ -664,7 +646,6 @@ enum DebugHooks {
         onboardingStepCount = state.steps.count
         guard index < state.steps.count else { return waitForFirstIndex(app) }
         let name = "\(index + 1)-\(state.step)"
-        if state.step == .code, UserDefaults.standard.bool(forKey: "debugSearchCode") { state.searchCode = true }
         waitUntil({ state.isLoaded }, deadline: Date().addingTimeInterval(60)) {
             if state.step == .folders { act(on: state.folders) }
             waitUntil({ state.isLoaded }, deadline: Date().addingTimeInterval(60)) {

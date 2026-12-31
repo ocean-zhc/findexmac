@@ -7,9 +7,37 @@ struct CombinedResultsView: View {
     @Bindable var controller: SearchWindowController
     let model: AppModel
     let app: AppController
+    @State private var fdaBannerDismissed = false
 
     var body: some View {
         VStack(spacing: 0) {
+            if controller.files.status?.fullDiskAccess == false, !fdaBannerDismissed {
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.shield").foregroundStyle(.orange)
+                    Text(L("Full Disk Access is not granted — ~/Documents, ~/Desktop, and ~/Downloads are skipped."))
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button(L("Open Privacy Settings…")) {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    Button(controller.files.restartingDaemon ? L("Restarting Indexer…") : L("Restart Indexer")) {
+                        controller.files.restartDaemon()
+                    }
+                    .disabled(controller.files.restartingDaemon)
+                    Button { fdaBannerDismissed = true } label: {
+                        Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("Dismiss"))
+                }
+                .controlSize(.small)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.08))
+                Divider()
+            }
             if let error = controller.files.displayError {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.circle").foregroundStyle(.secondary)
@@ -21,7 +49,7 @@ struct CombinedResultsView: View {
             }
             HStack(spacing: 0) {
                 results.frame(maxWidth: .infinity, maxHeight: .infinity)
-                if controller.showsPreview, let row = controller.selectedResult {
+                if controller.kindFilter != .apps, controller.showsPreview, let row = controller.selectedResult {
                     Divider()
                     detail(row).frame(width: 324)
                 }
@@ -30,35 +58,142 @@ struct CombinedResultsView: View {
     }
 
     @ViewBuilder private var results: some View {
-        if controller.results.isEmpty {
-            emptyState
+        if controller.kindFilter == .apps {
+            if controller.session.appResults.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "app").font(.system(size: 32, weight: .medium)).foregroundStyle(.secondary)
+                    Text(L("No matching apps")).font(.system(size: 16, weight: .semibold))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                AppLauncherGridView(
+                    apps: controller.session.appResults,
+                    selectedID: controller.session.selectedAppID,
+                    glassStyle: model.settings.glassStyle,
+                    onColumnsChanged: { controller.gridColumns = $0 },
+                    onSelect: { controller.session.selectApp($0) },
+                    onOpen: { controller.session.openApp($0) },
+                    onReveal: { controller.session.revealApp($0) },
+                    onCopy: { app, pathOnly in controller.session.copyApp(app, pathOnly: pathOnly) }
+                )
+            }
         } else {
             VStack(spacing: 0) {
-                ScrollViewReader { proxy in
-                    List(selection: $controller.selection) {
-                        ForEach(controller.results) { row in
-                            resultRow(row).tag(row.id).listRowSeparator(.hidden)
-                        }
-                    }
-                    .listStyle(.inset)
-                    .onChange(of: controller.selection) { _, selected in
-                        if let selected { proxy.scrollTo(selected) }
+                if !controller.session.appResults.isEmpty {
+                    AppLauncherStripView(
+                        apps: controller.session.appResults,
+                        selectedID: controller.session.selectedAppID,
+                        glassStyle: model.settings.glassStyle,
+                        onSelect: { controller.session.selectApp($0) },
+                        onOpen: { controller.session.openApp($0) },
+                        onReveal: { controller.session.revealApp($0) },
+                        onCopy: { app, pathOnly in controller.session.copyApp(app, pathOnly: pathOnly) }
+                    )
+                    if !controller.results.isEmpty || controller.searching {
+                        Divider().opacity(0.45)
+                        Text(L("Matching Results"))
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 8)
+                            .padding(.bottom, 2)
                     }
                 }
-                if controller.files.next != nil || !controller.search.results.weaker.isEmpty {
-                    HStack(spacing: 16) {
-                        if controller.files.next != nil {
-                            Button(controller.files.searching ? L("Loading…") : L("Load More")) { controller.files.loadMore() }
-                                .disabled(controller.files.searching)
-                        }
-                        if !controller.search.results.weaker.isEmpty,
-                           (controller.files.mode == .automatic || controller.files.mode == .meaning) {
-                            Button(controller.search.showWeaker ? L("Hide Weaker Matches") : L("Show Weaker Matches")) {
-                                controller.search.showWeaker.toggle()
+                if controller.results.isEmpty {
+                    if controller.session.appResults.isEmpty || controller.searching {
+                        emptyState
+                    } else {
+                        Spacer(minLength: 0)
+                    }
+                } else {
+                    if controller.effectiveViewMode == .grid {
+                        gridResults
+                    } else {
+                        listResults
+                    }
+                    if controller.files.next != nil || !controller.search.results.weaker.isEmpty {
+                        HStack(spacing: 16) {
+                            if controller.files.next != nil {
+                                Button(controller.files.searching ? L("Loading…") : L("Load More")) { controller.files.loadMore() }
+                                    .disabled(controller.files.searching)
                             }
-                        }
-                    }.controlSize(.small).padding(10)
+                            if !controller.search.results.weaker.isEmpty,
+                               (controller.files.mode == .automatic || controller.files.mode == .meaning) {
+                                Button(controller.search.showWeaker ? L("Hide Weaker Matches") : L("Show Weaker Matches")) {
+                                    controller.search.showWeaker.toggle()
+                                }
+                            }
+                        }.controlSize(.small).padding(10)
+                    }
                 }
+            }
+        }
+    }
+
+    private var listResults: some View {
+        let selectedID = controller.selection
+        let sourceFilter = controller.sourceFilter
+        return ScrollViewReader { proxy in
+            List(selection: $controller.selection) {
+                ForEach(controller.results) { row in
+                    CombinedResultRowView(
+                        row: row,
+                        isSelected: row.id == selectedID,
+                        sourceFilter: sourceFilter,
+                        onSelect: { controller.select(row) },
+                        onOpen: { controller.select(row); controller.open(row) },
+                        onOpenWith: { controller.select(row); controller.open(row, withApplicationAt: $0) },
+                        onReveal: { controller.reveal(row) },
+                        onCopy: { controller.copy(row, pathOnly: $0) },
+                        onDrag: { controller.session.recordRecentSearch() },
+                        onToggleSource: { source in
+                            controller.sourceFilter = controller.sourceFilter == source ? nil : source
+                        }
+                    )
+                    .equatable()
+                    .tag(row.id)
+                    .listRowSeparator(.hidden)
+                }
+            }
+            .listStyle(.inset)
+            .scrollContentBackground(.hidden)
+            .onChange(of: controller.selection) { _, selected in
+                if let selected { proxy.scrollTo(selected) }
+            }
+        }
+    }
+
+    private var gridResults: some View {
+        let selectedID = controller.selection
+        let tileMin: CGFloat = 152
+        let spacing: CGFloat = 12
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: tileMin, maximum: 220), spacing: spacing)], spacing: spacing) {
+                    ForEach(controller.results) { row in
+                        CombinedResultGridCell(
+                            row: row,
+                            isSelected: row.id == selectedID,
+                            onSelect: { controller.select(row) },
+                            onOpen: { controller.select(row); controller.open(row) },
+                            onOpenWith: { controller.select(row); controller.open(row, withApplicationAt: $0) },
+                            onReveal: { controller.reveal(row) },
+                            onCopy: { controller.copy(row, pathOnly: $0) },
+                            onDrag: { controller.session.recordRecentSearch() }
+                        )
+                        .equatable()
+                        .id(row.id)
+                    }
+                }
+                .padding(14)
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                let usable = max(tileMin, width - 28)
+                controller.gridColumns = max(1, Int((usable + spacing) / (tileMin + spacing)))
+            }
+            .onChange(of: controller.selection) { _, selected in
+                if let selected { proxy.scrollTo(selected) }
             }
         }
     }
@@ -138,7 +273,39 @@ struct CombinedResultsView: View {
         return L("Try fewer filters, a shorter phrase, or words you remember from the file.")
     }
 
-    private func resultRow(_ row: CombinedSearchResult) -> some View {
+    private func detail(_ row: CombinedSearchResult) -> some View {
+        CombinedResultDetail(row: row, session: controller.session,
+                             open: { controller.open(row) },
+                             openWith: { controller.open(row, withApplicationAt: $0) },
+                             reveal: { controller.reveal(row) },
+                             quickLook: { controller.toggleQuickLook() })
+    }
+}
+
+private struct CombinedResultRowView: View, Equatable {
+    let row: CombinedSearchResult
+    let isSelected: Bool
+    let sourceFilter: SearchMatchSource?
+    let onSelect: () -> Void
+    let onOpen: () -> Void
+    let onOpenWith: (URL) -> Void
+    let onReveal: () -> Void
+    let onCopy: (Bool) -> Void
+    let onDrag: () -> Void
+    let onToggleSource: (SearchMatchSource) -> Void
+
+    static func == (lhs: CombinedResultRowView, rhs: CombinedResultRowView) -> Bool {
+        lhs.row.id == rhs.row.id
+            && lhs.isSelected == rhs.isSelected
+            && lhs.sourceFilter == rhs.sourceFilter
+            && lhs.row.sources == rhs.row.sources
+            && lhs.row.semantic?.place == rhs.row.semantic?.place
+            && lhs.row.file?.git == rhs.row.file?.git
+            && lhs.row.file?.matches.first?.line == rhs.row.file?.matches.first?.line
+            && lhs.row.file?.matches.first?.text == rhs.row.file?.matches.first?.text
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 10) {
                 ThumbnailView(url: row.url, side: 40, iconOnly: row.kind == .code || row.kind == .folders || row.kind == .other)
@@ -162,47 +329,101 @@ struct CombinedResultsView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .overlay(FileDragArea(url: row.url, openTitle: row.semantic?.openTitle ?? L("Open"),
-                                  onClick: { controller.select(row) },
-                                  onOpen: { controller.select(row); controller.open(row) },
-                                  onOpenWith: { controller.select(row); controller.open(row, withApplicationAt: $0) },
-                                  onReveal: { controller.reveal(row) },
-                                  onCopy: { controller.copy(row, pathOnly: $0) },
-                                  onDrag: { controller.session.recordRecentSearch() }))
-            sourceBadges(row).padding(.leading, 50)
+                                  onClick: onSelect,
+                                  onOpen: onOpen,
+                                  onOpenWith: onOpenWith,
+                                  onReveal: onReveal,
+                                  onCopy: onCopy,
+                                  onDrag: onDrag))
+            HStack(spacing: 5) {
+                if row.sources.isEmpty, row.semantic != nil {
+                    Text(L("Weak suggestion")).font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+                ForEach(SearchMatchSource.allCases.filter(row.sources.contains)) { source in
+                    let active = sourceFilter == source
+                    Button { onToggleSource(source) } label: {
+                        Label(source.title, systemImage: source.symbol)
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Capsule().fill(active ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.07)))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(active ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                    .help(L("Show files matched by \(source.title.lowercased())"))
+                }
+            }
+            .padding(.leading, 50)
         }
         .padding(.vertical, 6)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L("\(row.name), \(row.kind.title), \(row.folder)"))
     }
+}
 
-    private func sourceBadges(_ row: CombinedSearchResult) -> some View {
-        HStack(spacing: 5) {
-            if row.sources.isEmpty, row.semantic != nil {
-                Text(L("Weak suggestion")).font(.system(size: 10)).foregroundStyle(.secondary)
-            }
-            ForEach(SearchMatchSource.allCases.filter(row.sources.contains)) { source in
-                let selected = controller.sourceFilter == source
-                Button {
-                    controller.sourceFilter = selected ? nil : source
-                } label: {
-                    Label(source.title, systemImage: source.symbol)
-                        .font(.system(size: 10, weight: .medium))
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Capsule().fill(selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.06)))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
-                .help(L("Show files matched by \(source.title.lowercased())"))
-            }
-        }
+private struct CombinedResultGridCell: View, Equatable {
+    let row: CombinedSearchResult
+    let isSelected: Bool
+    let onSelect: () -> Void
+    let onOpen: () -> Void
+    let onOpenWith: (URL) -> Void
+    let onReveal: () -> Void
+    let onCopy: (Bool) -> Void
+    let onDrag: () -> Void
+
+    static func == (lhs: CombinedResultGridCell, rhs: CombinedResultGridCell) -> Bool {
+        lhs.row.id == rhs.row.id
+            && lhs.isSelected == rhs.isSelected
+            && lhs.row.sources == rhs.row.sources
+            && lhs.row.semantic?.place == rhs.row.semantic?.place
     }
 
-    private func detail(_ row: CombinedSearchResult) -> some View {
-        CombinedResultDetail(row: row, session: controller.session,
-                             open: { controller.open(row) },
-                             openWith: { controller.open(row, withApplicationAt: $0) },
-                             reveal: { controller.reveal(row) },
-                             quickLook: { controller.toggleQuickLook() })
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .bottomLeading) {
+                ThumbnailView(
+                    url: row.url,
+                    side: 148,
+                    iconOnly: row.kind == .code || row.kind == .folders || row.kind == .other
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: 120)
+                .background(Color.primary.opacity(0.04))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                if let place = row.semantic?.place {
+                    PlaceBadge(text: place, onImage: true).padding(6)
+                }
+            }
+            Text(row.title)
+                .font(.system(size: 11.5, weight: .medium))
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Text(row.folder)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.head)
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isSelected ? Color.accentColor.opacity(0.2) : Color.primary.opacity(0.03))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(isSelected ? Color.accentColor.opacity(0.65) : Color.white.opacity(0.12), lineWidth: isSelected ? 1.5 : 0.5)
+        )
+        .overlay(
+            FileDragArea(url: row.url, openTitle: row.semantic?.openTitle ?? L("Open"),
+                         onClick: onSelect,
+                         onOpen: onOpen,
+                         onOpenWith: onOpenWith,
+                         onReveal: onReveal,
+                         onCopy: onCopy,
+                         onDrag: onDrag)
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityLabel(L("\(row.name), \(row.kind.title), \(row.folder)"))
     }
 }
 

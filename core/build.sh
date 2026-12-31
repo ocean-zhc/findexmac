@@ -20,11 +20,22 @@ if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app ]]; then
 fi
 SWIFT_BUILD_ARGS=(-c release)
 if [[ "$(xcode-select -p)" == */CommandLineTools && -z "${DEVELOPER_DIR:-}" ]]; then
-  BUILD_SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
-  if [[ ! -d "$BUILD_SDK" ]]; then
-    echo "The Command Line Tools need the macOS 26.5 SDK for this UI build; otherwise select a full Xcode installation." >&2
+  # Prefer macOS 26.x SDK under CLT because macOS 27.x SDK's @State macro requires SwiftUIMacros (Xcode-only plugin).
+  BUILD_SDK="$(ls -d /Library/Developer/CommandLineTools/SDKs/MacOSX26*.sdk /Library/Developer/CommandLineTools/SDKs/MacOSX27*.sdk /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk 2>/dev/null | sort -V | tail -n1 || true)"
+  if [[ -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ]]; then
+    BUILD_SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
+  else
+    SDK26="$(ls -d /Library/Developer/CommandLineTools/SDKs/MacOSX26*.sdk 2>/dev/null | sort -V | tail -n1 || true)"
+    [[ -n "$SDK26" ]] && BUILD_SDK="$SDK26"
+  fi
+  if [[ -z "$BUILD_SDK" || ! -d "$BUILD_SDK" ]]; then
+    BUILD_SDK="$(xcrun --show-sdk-path 2>/dev/null || true)"
+  fi
+  if [[ -z "$BUILD_SDK" || ! -d "$BUILD_SDK" ]]; then
+    echo "Could not locate a macOS 26+ SDK under Command Line Tools; install CLT or select full Xcode." >&2
     exit 1
   fi
+  echo "Using Command Line Tools SDK: $BUILD_SDK"
   SWIFT_BUILD_ARGS+=(--build-system native --sdk "$BUILD_SDK")
 fi
 

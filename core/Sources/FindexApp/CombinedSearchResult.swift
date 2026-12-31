@@ -25,10 +25,11 @@ enum SearchMatchSource: String, CaseIterable, Identifiable {
 }
 
 enum CombinedResultKind: String, CaseIterable, Identifiable {
-    case screenshots, images, documents, video, audio, code, folders, other
+    case apps, screenshots, images, documents, video, audio, code, folders, other
     var id: Self { self }
     var title: String {
         switch self {
+        case .apps: L("Apps")
         case .screenshots: L("Screenshots")
         case .images: L("Images")
         case .documents: L("Documents")
@@ -41,6 +42,7 @@ enum CombinedResultKind: String, CaseIterable, Identifiable {
     }
     var symbol: String {
         switch self {
+        case .apps: "app"
         case .screenshots: "camera.viewfinder"
         case .images: "photo"
         case .documents: "doc.text"
@@ -56,15 +58,31 @@ enum CombinedResultKind: String, CaseIterable, Identifiable {
 /// One file, with all observed match reasons and both engines' navigation information intact.
 struct CombinedSearchResult: Identifiable {
     let id: String
-    private(set) var semantic: ResultRow?
-    private(set) var file: DiskIndexRow?
+    let url: URL
+    let name: String
+    let title: String
+    let folder: String
+    private(set) var kind: CombinedResultKind
+    private(set) var semantic: ResultRow? {
+        didSet { kind = Self.classify(url: url, name: name, semantic: semantic, file: file) }
+    }
+    private(set) var file: DiskIndexRow? {
+        didSet { kind = Self.classify(url: url, name: name, semantic: semantic, file: file) }
+    }
     private(set) var sources: Set<SearchMatchSource> = []
     private var rank: Double = 0
 
-    var url: URL { URL(fileURLWithPath: id) }
-    var name: String { url.lastPathComponent }
-    var title: String { "\u{200E}" + name }
-    var folder: String { (url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath }
+    init(id: String) {
+        self.id = id
+        let u = URL(fileURLWithPath: id)
+        self.url = u
+        let n = u.lastPathComponent
+        self.name = n
+        self.title = "\u{200E}" + n
+        self.folder = (u.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath
+        self.kind = Self.classify(url: u, name: n, semantic: nil, file: nil)
+    }
+
     var excerpt: String? { semantic?.excerpt ?? file?.matches.first?.text }
 
     /// Visual files still need their picture when text matches are also available (for example OCR).
@@ -74,7 +92,7 @@ struct CombinedSearchResult: Identifiable {
             || url.pathExtension.lowercased() == "pdf"
     }
 
-    var kind: CombinedResultKind {
+    private static func classify(url: URL, name: String, semantic: ResultRow?, file: DiskIndexRow?) -> CombinedResultKind {
         if let semantic {
             switch semantic.kind {
             case .screenshot: return .screenshots
@@ -89,8 +107,7 @@ struct CombinedSearchResult: Identifiable {
         let ext = url.pathExtension.lowercased()
         if Self.extensions["code"]!.contains(ext)
             || ["makefile", "dockerfile", "gemfile", "rakefile", "justfile"].contains(name.lowercased()) { return .code }
-        let type = UTType(filenameExtension: ext)
-        if Self.extensions["image"]!.contains(ext) || type?.conforms(to: .image) == true {
+        if Self.extensions["image"]!.contains(ext) {
             let lower = name.lowercased()
             // Indexed screenshot metadata takes precedence; names are the fallback for unindexed pictures.
             let screenshot = ["screenshot", "screen shot", "cleanshot", "scr-", "截屏", "截图", "螢幕截圖"]
@@ -98,15 +115,26 @@ struct CombinedSearchResult: Identifiable {
                 || url.deletingLastPathComponent().lastPathComponent.lowercased() == "screenshots"
             return screenshot ? .screenshots : .images
         }
-        if Self.extensions["video"]!.contains(ext) || type?.conforms(to: .movie) == true { return .video }
-        if Self.extensions["audio"]!.contains(ext) || type?.conforms(to: .audio) == true { return .audio }
-        if Self.extensions["doc"]!.contains(ext) || type?.conforms(to: .text) == true
-            || type?.conforms(to: .pdf) == true { return .documents }
+        if Self.extensions["video"]!.contains(ext) { return .video }
+        if Self.extensions["audio"]!.contains(ext) { return .audio }
+        if Self.extensions["doc"]!.contains(ext) { return .documents }
+        guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else { return .other }
+        if type.conforms(to: .image) {
+            let lower = name.lowercased()
+            let screenshot = ["screenshot", "screen shot", "cleanshot", "scr-", "截屏", "截图", "螢幕截圖"]
+                .contains { lower.hasPrefix($0) }
+                || url.deletingLastPathComponent().lastPathComponent.lowercased() == "screenshots"
+            return screenshot ? .screenshots : .images
+        }
+        if type.conforms(to: .movie) { return .video }
+        if type.conforms(to: .audio) { return .audio }
+        if type.conforms(to: .text) || type.conforms(to: .pdf) { return .documents }
         return .other
     }
 
     static func merge(semantic: [ResultRow], files: [DiskIndexRow]) -> [CombinedSearchResult] {
         var combined: [String: CombinedSearchResult] = [:]
+        combined.reserveCapacity(semantic.count + files.count)
         for (index, row) in semantic.enumerated() {
             let path = row.url.standardizedFileURL.path
             var result = combined[path] ?? CombinedSearchResult(id: path)

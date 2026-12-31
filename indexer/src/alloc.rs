@@ -128,16 +128,27 @@ pub fn kept() -> bool {
 }
 
 /// The list whose blocks fit `size` bytes (LISTS and up: none).
+#[inline]
 fn fit(size: usize) -> usize {
     (size.max(16).next_power_of_two().trailing_zeros() - 4) as usize
 }
 
-/// The list a block of `size` bytes goes on (LISTS and up: none).
-fn list(size: usize) -> usize {
-    (usize::BITS - 5 - size.max(16).leading_zeros()) as usize
+/// Canonical size-class layout when managed by our per-thread free lists:
+/// keeps `alloc`, `dealloc`, and `realloc` strictly aligned on the same list
+/// so blocks never silently downgrade (32B -> 16B) or misreport `THREAD_BYTES`.
+#[inline]
+fn classed(l: Layout) -> Layout {
+    if l.align() <= 16 {
+        let c = fit(l.size());
+        if c < LISTS {
+            return unsafe { Layout::from_size_align_unchecked(16 << c, l.align()) };
+        }
+    }
+    small(l)
 }
 
 /// Requests under 16 bytes, made as 16.
+#[inline]
 fn small(l: Layout) -> Layout {
     if l.size() < 16 { unsafe { Layout::from_size_align_unchecked(16, l.align()) } } else { l }
 }
@@ -156,7 +167,7 @@ unsafe impl GlobalAlloc for Alloc {
                 unsafe { libc::mmap(std::ptr::null_mut(), l.size(), libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
             return if p == libc::MAP_FAILED { std::ptr::null_mut() } else { p as *mut u8 };
         }
-        take(l).unwrap_or_else(|| unsafe { System.alloc(small(l)) })
+        take(l).unwrap_or_else(|| unsafe { System.alloc(classed(l)) })
     }
 
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
@@ -169,7 +180,7 @@ unsafe impl GlobalAlloc for Alloc {
                 unsafe { p.write_bytes(0, l.size()) };
                 p
             }
-            None => unsafe { System.alloc_zeroed(small(l)) },
+            None => unsafe { System.alloc_zeroed(classed(l)) },
         }
     }
 
@@ -178,32 +189,36 @@ unsafe impl GlobalAlloc for Alloc {
             unsafe { libc::munmap(p as *mut libc::c_void, l.size()) };
             return;
         }
-        let kept = l.align() <= 16 && FREE.with(|f| unsafe { (*f.get()).keep(list(l.size()), p) });
+        let kept = l.align() <= 16 && FREE.with(|f| unsafe { (*f.get()).keep(fit(l.size()), p) });
         if !kept {
-            unsafe { System.dealloc(p, small(l)) }
+            unsafe { System.dealloc(p, classed(l)) }
         }
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
-        // A thread that keeps blocks moves one to grow it: malloc's realloc
-        // is slow in its space-efficient mode.
+        let old_l = classed(l);
+        let new_l = classed(unsafe { Layout::from_size_align_unchecked(new_size, l.align()) });
+        // A thread that keeps blocks moves one when changing size class: malloc's
+        // realloc is slow in its space-efficient mode, and returning `p` across
+        // size classes would corrupt `THREAD_BYTES` accounting on `dealloc`.
         if l.size() < BIG && new_size < BIG && l.align() <= 16 && FREE.with(|f| unsafe { (*f.get()).on }) {
-            if new_size <= l.size() {
+            if old_l.size() == new_l.size() {
                 return p;
             }
             let q = unsafe { self.alloc(Layout::from_size_align_unchecked(new_size, l.align())) };
             if !q.is_null() {
                 unsafe {
-                    std::ptr::copy_nonoverlapping(p, q, l.size());
+                    std::ptr::copy_nonoverlapping(p, q, l.size().min(new_size));
                     self.dealloc(p, l);
                 }
             }
             return q;
         }
         if (l.size() < BIG && new_size < BIG) || l.align() > 16384 {
-            // Malloc's own, which may grow a block in place (one off a list
-            // is malloc's too).
-            return unsafe { System.realloc(p, small(l), new_size.max(16)) };
+            if old_l.size() == new_l.size() && l.align() <= 16 {
+                return p;
+            }
+            return unsafe { System.realloc(p, old_l, new_l.size()) };
         }
         let q = unsafe { self.alloc(Layout::from_size_align_unchecked(new_size, l.align())) };
         if !q.is_null() {
@@ -283,5 +298,34 @@ mod tests {
         for (p, size, b) in rx.lock().unwrap().iter() {
             check(p, size, b);
         }
+    }
+
+    /// Shrinking across size classes must account bytes against the new class
+    /// and never leak a large block onto a small free list.
+    #[test]
+    fn realloc_shrink_keeps_class_accounting() {
+        keep_on_this_thread();
+        drain();
+        let big = Layout::from_size_align(65_536, 8).unwrap();
+        let p = unsafe { Alloc.alloc(big) };
+        assert!(!p.is_null());
+        unsafe { p.write_bytes(0xAB, 65_536) };
+        let q = unsafe { Alloc.realloc(p, big, 16) };
+        assert!(!q.is_null());
+        assert!(unsafe { std::slice::from_raw_parts(q, 16) }.iter().all(|&b| b == 0xAB));
+        FREE.with(|f| unsafe {
+            let l = &*f.get();
+            assert_eq!(l.n[fit(65_536)], 1);
+            assert_eq!(l.n[fit(16)], 0);
+            assert_eq!(l.bytes, 65_536);
+        });
+        let small_l = Layout::from_size_align(16, 8).unwrap();
+        unsafe { Alloc.dealloc(q, small_l) };
+        FREE.with(|f| unsafe {
+            let l = &*f.get();
+            assert_eq!(l.n[fit(16)], 1);
+            assert_eq!(l.bytes, 65_536 + 16);
+        });
+        drain();
     }
 }

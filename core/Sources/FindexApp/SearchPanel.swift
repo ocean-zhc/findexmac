@@ -32,7 +32,7 @@ final class SearchPanelController {
     var results: [CombinedSearchResult] { session.results }
     var selection: String? { session.selection }
     var phase: SearchPhase { !isExpanded ? .empty : session.searching ? .words : .meaning }
-    var isExpanded: Bool { session.files.canSearch }
+    var isExpanded: Bool { session.files.canSearch || !session.appResults.isEmpty }
     var isCode: Bool { session.search.isCode }
     var showWeaker: Bool { session.search.showWeaker }
     private(set) var note: String?
@@ -52,8 +52,9 @@ final class SearchPanelController {
     @ObservationIgnored private var shownAt = Date.distantPast
     /// Fading out: still on screen, but gone as far as everything else is concerned.
     @ObservationIgnored private var fading = false
-    /// The panel took the Dock icon away from an open window (see `show()`); it comes back once the panel is gone.
-    @ObservationIgnored private var withoutDockIcon = false
+    /// The app that had keyboard focus before the panel opened, so Esc / hotkey toggle restores focus seamlessly.
+    @ObservationIgnored private var previousApp: NSRunningApplication?
+    @ObservationIgnored private var appearanceObserver: NSObjectProtocol?
     @ObservationIgnored private var activity: NSObjectProtocol?
     /// True once ↑/↓ moved the selection since the last edit: then Space previews instead of typing a space.
     private var navigated: Bool { session.navigated }
@@ -79,38 +80,48 @@ final class SearchPanelController {
 
     func openDiskIndex() { openInWindow() }
 
+    /// Builds the panel window offscreen during first idle RunLoop so the first hotkey press shows in <5 ms.
+    func prewarm() {
+        guard window == nil else { return }
+        let built = makeWindow()
+        built.alphaValue = 0
+        built.orderOut(nil)
+    }
+
     // MARK: Showing
 
     func toggle() {
-        isVisible ? hide() : show()
+        isVisible ? dismiss() : show()
     }
 
     func show() {
         let started = Date()
         shownAt = started
+        if let frontmost = NSWorkspace.shared.frontmostApplication,
+           frontmost.processIdentifier != NSRunningApplication.current.processIdentifier {
+            previousApp = frontmost
+        }
         let window = self.window ?? makeWindow()
         active = true
         observationGeneration += 1
         finalRevision = -1
+        Thumbnails.shared.cancelDelayedClear()
+        app.engine.prewarm()
         session.activate(.panel)
         observeSearch()
         placeWindow(window)
         if AppController.offscreen { return }
-        // With a window open the app is regular (it has the Dock icon), and a regular app's windows don't join another
-        // app's fullscreen Space: the panel would stay on the desktop it was last shown on, and macOS would switch
-        // there. So unless you're in one of the app's windows already, the Dock icon steps away while the panel is up.
-        if NSApp.activationPolicy() == .regular, !NSApp.isActive {
-            NSApp.setActivationPolicy(.accessory)
-            withoutDockIcon = true
-        }
-        // Activate for real: a background app's main thread drops to efficiency cores (App Nap), which can make
-        // search 5× slower.
-        bringAppToFront()
         fading = false   // shown again while it faded out: it comes back from where it got to
         window.ignoresMouseEvents = false
         window.canHide = true
         if !window.isVisible { window.alphaValue = 0 }
-        window.makeKeyAndOrderFront(nil)
+        // `.nonactivatingPanel` lets the panel float over fullscreen apps without switching Spaces or hiding the Dock icon.
+        if NSApp.isActive {
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            window.orderFrontRegardless()
+            window.makeKey()
+        }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = Self.fadeIn
             window.animator().alphaValue = 1
@@ -144,7 +155,7 @@ final class SearchPanelController {
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
         if !session.isActive {
-            Thumbnails.shared.clear()
+            Thumbnails.shared.scheduleClear(after: 60)
             Previews.shared.clear()
         }
         guard let window, window.isVisible, !fading else { return }
@@ -159,15 +170,6 @@ final class SearchPanelController {
                 self.fading = false
                 window.orderOut(nil)
                 window.canHide = true
-                if self.withoutDockIcon {
-                    self.withoutDockIcon = false
-                    // Back, unless the window it stepped away for closed meanwhile.
-                    if NSApp.windows.contains(where: {
-                        $0 !== window && $0.level == .normal && ($0.isVisible || $0.isMiniaturized)
-                    }) {
-                        NSApp.setActivationPolicy(.regular)
-                    }
-                }
                 self.app.windowClosed()
             }
         }
@@ -181,6 +183,8 @@ final class SearchPanelController {
         let observedGeneration = observationGeneration
         withObservationTracking {
             _ = session.results
+            _ = session.appResults
+            _ = session.selectedAppID
             _ = session.searching
             _ = session.query
             _ = session.revision
@@ -222,24 +226,26 @@ final class SearchPanelController {
             return event
         }
         resignObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+            forName: NSWindow.didResignKeyNotification, object: window, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.hide() }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if QLPreviewPanel.sharedPreviewPanelExists(),
+                   QLPreviewPanel.shared().isVisible,
+                   QLPreviewPanel.shared().dataSource === self.window {
+                    return
+                }
+                self.hide()
+            }
         }
-        // Another of the app's windows came forward (⌘, or ⌘N while the panel was up): the panel steps away, like
-        // Spotlight, rather than float over it and take its keys.
+        // Another of the app's windows came forward (⌘, or ⌘N while the panel was up): the panel steps away.
         keyWindowObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
         ) { [weak self] note in
-            let window = note.object as? NSWindow
+            let became = note.object as? NSWindow
             MainActor.assumeIsolated {
-                guard let self, let window, window !== self.window, !(window is QLPreviewPanel) else { return }
-                if Date().timeIntervalSince(self.shownAt) < 0.5 {
-                    // Activating the app can hand the key to its last window just after the panel opened: take it back.
-                    self.window?.makeKey()
-                } else {
-                    self.hide()
-                }
+                guard let self, let became, became !== self.window, !(became is QLPreviewPanel) else { return }
+                self.hide()
             }
         }
     }
@@ -276,6 +282,14 @@ final class SearchPanelController {
         case 125, 126:  // ↓ ↑
             guard modifiers.isEmpty else { return false }
             moveSelection(by: event.keyCode == 125 ? 1 : -1)
+            return true
+        case 123, 124:  // ← →
+            guard modifiers.isEmpty, session.selectedApp != nil, navigated else { return false }
+            session.moveApp(by: event.keyCode == 124 ? 1 : -1)
+            return true
+        case 48:  // Tab
+            guard modifiers.isEmpty, !session.appResults.isEmpty else { return false }
+            session.moveApp(by: 1)
             return true
         case 36, 76:  // ↩, enter
             if modifiers == .command {
@@ -316,8 +330,13 @@ final class SearchPanelController {
 
     // MARK: Actions
 
-    /// ↩: the file in its app, at the page or moment that matched when the app can be told where.
+    /// ↩: launch the selected app, or open the file in its app at the page or moment that matched.
     func openSelected() {
+        if let app = session.selectedApp {
+            session.openApp(app)
+            hide()
+            return
+        }
         guard let row = selectedRow else { return }
         session.open(row)
         hide()
@@ -330,12 +349,22 @@ final class SearchPanelController {
     }
 
     func revealSelected() {
+        if let app = session.selectedApp {
+            session.revealApp(app)
+            hide()
+            return
+        }
         guard let row = selectedRow else { return }
         session.reveal(row)
         hide()
     }
 
     func copySelected() {
+        if let app = session.selectedApp {
+            session.copyApp(app, to: pasteboard)
+            flash(L("Copied \(app.name)"))
+            return
+        }
         guard let row = selectedRow else { return }
         // As a file, like ⌘C in Finder: paste into a folder, a chat or a mail.
         session.copy(row, to: pasteboard)
@@ -354,27 +383,20 @@ final class SearchPanelController {
         app.chooseFolders()
     }
 
-    /// "code:" without code search: hide, and open where code folders are chosen.
-    func setUpCodeSearch() {
-        hide()
-        app.chooseCodeFolders()
-    }
-
     /// An example from the code hint, as if typed.
     func tryExample(_ text: String) {
         query = text
     }
 
-    /// Esc: hide, and give the keyboard back to the app you came from (at once: the fade doesn't hold it).
+    /// Esc or hotkey toggle: hide, and give keyboard focus back to the app that was active beforehand.
     private func dismiss() {
-        // Hiding the app gives the keyboard back at once; the panel is left out of it so that it can still fade. So are
-        // the app's windows: brought back by the panel's next activation, they'd take macOS to their Space.
-        window?.canHide = false
-        let windows = NSApp.windows.filter { $0 !== window && $0.canHide && $0.isVisible }
-        windows.forEach { $0.canHide = false }
+        let target = previousApp
+        previousApp = nil
+        let shouldRestore = NSApp.isActive
         hide()
-        NSApp.hide(nil)
-        windows.forEach { $0.canHide = true }
+        if shouldRestore, let target, !target.isTerminated {
+            target.activate()
+        }
     }
 
     private func flash(_ text: String) {
@@ -413,13 +435,30 @@ final class SearchPanelController {
         let window = SearchPanelWindow()
         let hosting = NSHostingView(rootView: SearchPanelView(controller: self))
         hosting.sizingOptions = []
-        window.contentView = Self.background(containing: hosting)
+        let container = FindexBackdropFactory.wrap(hosting, cornerRadius: 18, style: model.settings.glassStyle)
+        window.contentView = container
+        if appearanceObserver == nil {
+            appearanceObserver = NotificationCenter.default.addObserver(
+                forName: .appAppearanceChanged, object: nil, queue: .main
+            ) { [weak self, weak container] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let container else { return }
+                    FindexBackdropFactory.updateBackdrop(in: container, cornerRadius: 18, style: self.model.settings.glassStyle)
+                }
+            }
+        }
         self.window = window
         return window
     }
 
+    static let appsOnlyHeight: CGFloat = 190
+
     private var desiredHeight: CGFloat {
-        isExpanded ? Self.expandedHeight : Self.fieldHeight
+        guard isExpanded else { return Self.fieldHeight }
+        if !session.appResults.isEmpty && results.isEmpty && !session.searching {
+            return Self.appsOnlyHeight
+        }
+        return Self.expandedHeight
     }
 
     /// Centered on the screen with the pointer, a little above the middle, like Spotlight.
@@ -446,41 +485,13 @@ final class SearchPanelController {
         }
     }
 
-    /// Glass (or vibrancy before macOS 26) behind the SwiftUI content. The content sits beside the glass rather than
-    /// inside it, since NSGlassEffectView resizes its contentView itself.
-    private static func background(containing content: NSView) -> NSView {
-        let radius: CGFloat = 18
-        let backdrop: NSView
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView()
-            glass.cornerRadius = radius
-            backdrop = glass
-        } else {
-            let effect = NSVisualEffectView()
-            effect.material = .popover
-            effect.state = .active
-            effect.blendingMode = .behindWindow
-            effect.wantsLayer = true
-            effect.layer?.cornerRadius = radius
-            effect.layer?.masksToBounds = true
-            backdrop = effect
-        }
-        let container = NSView()
-        for view in [backdrop, content] {
-            view.frame = container.bounds
-            view.autoresizingMask = [.width, .height]
-            container.addSubview(view)
-        }
-        return container
-    }
-
     /// Draws the panel into a PNG (see `Snapshot`); the glass doesn't draw that way, so it's on the window color.
     func snapshot(to url: URL) throws {
         try Snapshot.write(window, to: url, cornerRadius: 18)
     }
 }
 
-/// The floating panel. Unlike most floating panels it becomes key, because you type into it.
+/// The floating non-activating panel: floats over fullscreen Spaces without stealing app activation or switching Spaces.
 final class SearchPanelWindow: NSPanel, QLPreviewPanelDataSource {
     /// What Space / ⌘Y previews.
     var previewURL: URL?
@@ -488,11 +499,11 @@ final class SearchPanelWindow: NSPanel, QLPreviewPanelDataSource {
     init() {
         super.init(contentRect: NSRect(x: 0, y: 0, width: SearchPanelController.width,
                                        height: SearchPanelController.fieldHeight),
-                   styleMask: [.borderless, .fullSizeContentView], backing: .buffered, defer: true)
+                   styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView], backing: .buffered, defer: true)
         isFloatingPanel = true
         level = .floating
         hidesOnDeactivate = false   // the controller hides it, and also tidies up
-        collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true

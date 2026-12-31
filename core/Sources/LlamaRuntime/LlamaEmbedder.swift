@@ -58,20 +58,19 @@ public final class LlamaEmbedder: Embedder {
             throw WorkerError.failed("can't load \(models.text.path)")
         }
         // One input must fit one micro-batch: 2048 tokens (the reference's cut), which also holds a 1120-token image or
-        // a 750-token 30 s clip. Queries are short, so the query encoder reserves less and cuts at 512.
-        let maxTokens = textOnly ? 512 : 2048
+        // a 750-token 30 s clip. Queries are short single sequences, so the query encoder reserves far less memory.
+        let maxTokens = textOnly ? 128 : 2048
         var params = llama_context_default_params()
         params.n_ctx = UInt32(maxTokens)
         params.n_batch = UInt32(maxTokens)
         params.n_ubatch = UInt32(maxTokens)
-        params.n_seq_max = UInt32(Self.maxSequences)
-        params.kv_unified = true   // each input may use the whole context, as in llama-embedding
+        params.n_seq_max = UInt32(textOnly ? 1 : Self.maxSequences)
+        params.kv_unified = !textOnly
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO
         params.embeddings = true
         params.pooling_type = LLAMA_POOLING_TYPE_MEAN
-        #if !os(macOS)
         params.n_threads = Self.threads
         params.n_threads_batch = Self.threads
-        #endif
         guard let context = llama_init_from_model(model, params) else {
             llama_model_free(model)
             throw WorkerError.failed("can't create a llama.cpp context")
@@ -81,12 +80,10 @@ public final class LlamaEmbedder: Embedder {
             var mediaParams = mtmd_context_params_default()
             mediaParams.use_gpu = !Self.cpuOnly
             mediaParams.print_timings = false
-            mediaParams.warmup = true
+            mediaParams.warmup = false
             mediaParams.image_min_tokens = 1      // never rescale: images arrive at their final size (ImageSizing)
             mediaParams.image_max_tokens = 1120
-            #if !os(macOS)
             mediaParams.n_threads = Self.threads
-            #endif
             media = mtmd_init_from_file(mediaFile.path, model, mediaParams)
             if media == nil {
                 llama_free(context)
@@ -105,9 +102,9 @@ public final class LlamaEmbedder: Embedder {
         let known = Self.modelInfo
         info = WorkerInfo(model: known.model, revision: known.revision, runtime: known.runtime, dtype: known.dtype,
                           dim: embeddingSize, textOnly: textOnly, loadSeconds: nil)
-        // The first calls build the Metal pipelines: pay that now (the panel is opening).
+        // One warmup pass builds the Metal pipelines for queries without doubling cold start time.
         do {
-            for _ in 0..<2 { _ = try embedTexts([Prompts.query("warm up")]) }
+            _ = try embedTexts([Prompts.query("warm up")])
         } catch {
             close()
             throw error
@@ -145,9 +142,156 @@ public final class LlamaEmbedder: Embedder {
     }
 
     public func embedImages(_ paths: [String], budget: Int) throws -> [Embedding] {
+        guard let media else { throw WorkerError.failed("this embedder was started text-only") }
+        guard Self.budgets.contains(budget) else { throw WorkerError.failed("budget must be one of \(Self.budgets)") }
+        guard paths.count > 1 else {
+            return paths.map { path in embedding { try embedMedia(path, image: true, budget: budget) } }
+        }
+        var results = [Embedding](repeating: Embedding(vector: nil, error: nil), count: paths.count)
+        struct PreparedItem {
+            let index: Int
+            let bitmap: OpaquePointer
+            let chunks: OpaquePointer
+            let totalTokens: Int
+        }
+        var items: [PreparedItem] = []
+        items.reserveCapacity(paths.count)
+        defer {
+            for item in items {
+                mtmd_input_chunks_free(item.chunks)
+                mtmd_bitmap_free(item.bitmap)
+            }
+        }
+        for (idx, path) in paths.enumerated() {
+            do {
+                let bitmap = try load(path, image: true, budget: budget)
+                guard let chunks = mtmd_input_chunks_init() else {
+                    mtmd_bitmap_free(bitmap)
+                    throw LlamaError("can't allocate chunks for \(path)")
+                }
+                var bitmaps: [OpaquePointer?] = [bitmap]
+                let status = String(cString: mtmd_default_marker()).withCString { marker in
+                    var text = mtmd_input_text(text: marker, text_len: strlen(marker), add_special: true, parse_special: true)
+                    return mtmd_tokenize(media, chunks, &text, &bitmaps, 1)
+                }
+                guard status == 0 else {
+                    mtmd_input_chunks_free(chunks)
+                    mtmd_bitmap_free(bitmap)
+                    throw LlamaError("can't tokenize \(path) (\(status))")
+                }
+                var total = 0
+                for cIdx in 0..<mtmd_input_chunks_size(chunks) {
+                    if let chunk = mtmd_input_chunks_get(chunks, cIdx) {
+                        total += mtmd_input_chunk_get_n_tokens(chunk)
+                    }
+                }
+                items.append(PreparedItem(index: idx, bitmap: bitmap, chunks: chunks, totalTokens: total))
+            } catch {
+                results[idx] = Embedding(vector: nil, error: String("\(error)".prefix(300)))
+            }
+        }
+        guard !items.isEmpty else { return results }
+        guard let mtmdBatch = mtmd_batch_init(media) else {
+            for item in items {
+                results[item.index] = embedding { try embedTokenized(item.chunks) }
+            }
+            return results
+        }
+        defer { mtmd_batch_free(mtmdBatch) }
+        var added = 0
+        for item in items {
+            for cIdx in 0..<mtmd_input_chunks_size(item.chunks) {
+                guard let chunk = mtmd_input_chunks_get(item.chunks, cIdx),
+                      mtmd_input_chunk_get_type(chunk) != MTMD_INPUT_CHUNK_TYPE_TEXT else { continue }
+                if mtmd_batch_add_chunk(mtmdBatch, chunk) == 0 {
+                    added += 1
+                }
+            }
+        }
+        let batchEncoded = added > 0 && mtmd_batch_encode(mtmdBatch) == 0
+        if !batchEncoded {
+            for item in items {
+                results[item.index] = embedding { try embedTokenized(item.chunks) }
+            }
+            return results
+        }
+        reset()
+        var seqIndices: [Int] = []
+        func flush() throws {
+            guard !seqIndices.isEmpty else { return }
+            let vectors = try run()
+            for (seq, itemIdx) in seqIndices.enumerated() where seq < vectors.count {
+                results[itemIdx] = Embedding(vector: vectors[seq], error: nil)
+            }
+            seqIndices.removeAll(keepingCapacity: true)
+        }
+        for item in items {
+            if item.totalTokens > maxTokens {
+                results[item.index] = Embedding(vector: nil, error: "input exceeds maxTokens (\(item.totalTokens))")
+                continue
+            }
+            if Int(sequences) == Self.maxSequences || (tokens + item.totalTokens > maxTokens && !seqIndices.isEmpty) {
+                try flush()
+            }
+            do {
+                begin()
+                for cIdx in 0..<mtmd_input_chunks_size(item.chunks) {
+                    guard let chunk = mtmd_input_chunks_get(item.chunks, cIdx) else { continue }
+                    if mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT {
+                        var count = 0
+                        guard let toks = mtmd_input_chunk_get_tokens_text(chunk, &count) else { continue }
+                        for i in 0..<count { try add(token: toks[i]) }
+                    } else {
+                        guard let rows = mtmd_batch_get_output_embd(mtmdBatch, chunk) else {
+                            throw LlamaError("missing batched image embedding")
+                        }
+                        try add(rows: rows, count: mtmd_input_chunk_get_n_tokens(chunk))
+                    }
+                }
+                seqIndices.append(item.index)
+            } catch {
+                results[item.index] = Embedding(vector: nil, error: String("\(error)".prefix(300)))
+                reset()
+                seqIndices.removeAll(keepingCapacity: true)
+            }
+        }
+        try? flush()
+        return results
+    }
+
+    /// In-memory RGB888 image embedding helper to avoid temporary PNG/JPEG write + `stb_image` re-decode.
+    public func embedImagePixels(rgb: UnsafePointer<UInt8>, width: Int, height: Int, budget: Int) throws -> [Float] {
         guard media != nil else { throw WorkerError.failed("this embedder was started text-only") }
         guard Self.budgets.contains(budget) else { throw WorkerError.failed("budget must be one of \(Self.budgets)") }
-        return paths.map { path in embedding { try embedMedia(path, image: true, budget: budget) } }
+        guard let target = ImageSizing.targetSize(height: height, width: width, budget: budget) else {
+            throw LlamaError("image too thin to embed")
+        }
+        let bitmap: OpaquePointer?
+        if target == (height, width) {
+            bitmap = mtmd_bitmap_init(UInt32(width), UInt32(height), rgb)
+        } else {
+            let pixels = ImageSizing.resizeBicubic(rgb, width: width, height: height,
+                                                   toWidth: target.width, toHeight: target.height)
+            bitmap = mtmd_bitmap_init(UInt32(target.width), UInt32(target.height), pixels)
+        }
+        guard let bitmap else { throw LlamaError("can't allocate bitmap") }
+        defer { mtmd_bitmap_free(bitmap) }
+        return try embedBitmap(bitmap, label: "in-memory image")
+    }
+
+    /// In-memory 16 kHz mono Float32 audio embedding helper to avoid temporary WAV write + `miniaudio` re-decode.
+    public func embedAudioPCM(samples: [Float]) throws -> [Float] {
+        guard let media else { throw WorkerError.failed("this embedder was started text-only") }
+        let limit = 30 * Int(mtmd_get_audio_sample_rate(media))
+        let count = min(samples.count, limit)
+        guard count > 0 else { throw LlamaError("empty audio buffer") }
+        let bitmap = samples.withUnsafeBufferPointer { buf -> OpaquePointer? in
+            guard let base = buf.baseAddress else { return nil }
+            return mtmd_bitmap_init_from_audio(count, base)
+        }
+        guard let bitmap else { throw LlamaError("can't allocate audio bitmap") }
+        defer { mtmd_bitmap_free(bitmap) }
+        return try embedBitmap(bitmap, label: "in-memory audio")
     }
 
     public func embedAudio(_ paths: [String]) throws -> [Embedding] {
@@ -169,6 +313,10 @@ public final class LlamaEmbedder: Embedder {
     private func embedMedia(_ path: String, image: Bool, budget: Int) throws -> [Float] {
         let bitmap = try load(path, image: image, budget: budget)
         defer { mtmd_bitmap_free(bitmap) }
+        return try embedBitmap(bitmap, label: path)
+    }
+
+    private func embedBitmap(_ bitmap: OpaquePointer, label: String) throws -> [Float] {
         let chunks = mtmd_input_chunks_init()
         defer { mtmd_input_chunks_free(chunks) }
         var bitmaps: [OpaquePointer?] = [bitmap]
@@ -176,7 +324,11 @@ public final class LlamaEmbedder: Embedder {
             var text = mtmd_input_text(text: marker, text_len: strlen(marker), add_special: true, parse_special: true)
             return mtmd_tokenize(media, chunks, &text, &bitmaps, 1)
         }
-        guard status == 0 else { throw LlamaError("can't tokenize \(path) (\(status))") }
+        guard status == 0 else { throw LlamaError("can't tokenize \(label) (\(status))") }
+        return try embedTokenized(chunks, label: label)
+    }
+
+    private func embedTokenized(_ chunks: OpaquePointer?, label: String = "media") throws -> [Float] {
         reset()
         begin()
         for index in 0..<mtmd_input_chunks_size(chunks) {
@@ -187,7 +339,7 @@ public final class LlamaEmbedder: Embedder {
                 for i in 0..<count { try add(token: tokens[i]) }
             } else {
                 guard mtmd_encode_chunk(media, chunk) == 0, let rows = mtmd_get_output_embd(media) else {
-                    throw LlamaError("the encoder failed on \(path)")
+                    throw LlamaError("the encoder failed on \(label)")
                 }
                 try add(rows: rows, count: mtmd_input_chunk_get_n_tokens(chunk))
             }
@@ -343,7 +495,20 @@ public final class LlamaEmbedder: Embedder {
         #endif
     }()
 
-    #if !os(macOS)
+    #if os(macOS)
+    /// Performance-core count (`hw.perflevel0.physicalcpu`) on Apple Silicon so CPU fallback / mtmd preprocessing
+    /// doesn't stall on slow E-cores or default to 4 threads.
+    static let threads: Int32 = {
+        let chosen = ProcessInfo.processInfo.environment["FINDEX_THREADS"].flatMap(Int32.init)
+        if let chosen { return max(1, chosen) }
+        var count: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("hw.perflevel0.physicalcpu", &count, &size, nil, 0) == 0, count > 0 {
+            return count
+        }
+        return max(1, Int32(min(ProcessInfo.processInfo.activeProcessorCount, 8)))
+    }()
+    #else
     /// The threads llama.cpp computes on (what runs on the CPU: all of it on a machine without a GPU): every logical
     /// processor up to 8, where llama.cpp's default is 4; `FINDEX_THREADS` says otherwise. 43 photos, 2026-10-12: an
     /// i5-8350U laptop (4 cores, 8 threads) 227 s on 4 threads, 174 s on 8; a Core Ultra 9 285K (8 + 16

@@ -23,14 +23,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
-        // For testing both themes: `-forceAppearance dark` (or light).
+        let settings = AppSettings.load()
+        // For testing both themes: `-forceAppearance dark` (or light); otherwise apply saved theme mode.
         switch UserDefaults.standard.string(forKey: "forceAppearance") {
         case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
         case "light": NSApp.appearance = NSAppearance(named: .aqua)
-        default: break
+        default: NSApp.appearance = settings.themeMode.nsAppearance
         }
-
-        let settings = AppSettings.load()
         AppLog.shared.open(in: settings.indexDirectory)
         log("launch pid \(getpid()): roots \(settings.roots.map { tildePath($0.path) }) · "
             + "index \(tildePath(settings.indexDirectory.path)) · models \(tildePath(settings.modelsDirectory.path))")

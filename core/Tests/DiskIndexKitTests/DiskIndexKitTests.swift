@@ -175,6 +175,82 @@ func brokenStreamReconnects(operation: String) async throws {
     await client.close()
 }
 
+@Test func directUnixSocketHandlesConcurrentUnicodeAndCancel() async throws {
+    // Keep socket path short (<104 bytes sun_path limit on macOS).
+    let token = String(UUID().uuidString.prefix(8)).lowercased()
+    let socketURL = URL(fileURLWithPath: "/tmp/fx-\(token).sock")
+    let scriptURL = URL(fileURLWithPath: "/tmp/fx-\(token).py")
+    let serverScript = #"""
+    import json, os, signal, socket, sys, threading, time
+    path = sys.argv[1]
+    if os.path.exists(path): os.unlink(path)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    srv.listen(4)
+    def handle(conn):
+        buf = b""
+        while True:
+            chunk = conn.recv(65536)
+            if not chunk: break
+            buf += chunk
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                if not raw: continue
+                req = json.loads(raw.decode("utf-8"))
+                op = req.get("op")
+                if op == "briefWait": time.sleep(0.2)
+                resp = {"ok": True, "id": req["id"], "took_us": 17}
+                if op == "search":
+                    resp["hits"] = [{"path": "/tmp/" + req.get("q", ""), "kind": "file", "size": 12, "mtime": 0, "score": 99}]
+                conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+        conn.close()
+    def stop(*_):
+        srv.close()
+        if os.path.exists(path): os.unlink(path)
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, stop)
+    while True:
+        try:
+            conn, _ = srv.accept()
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+        except OSError:
+            break
+    """#
+    try serverScript.write(to: scriptURL, atomically: true, encoding: .utf8)
+    let server = Process()
+    server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    server.arguments = [scriptURL.path, socketURL.path]
+    server.standardOutput = FileHandle.nullDevice
+    server.standardError = FileHandle.nullDevice
+    try server.run()
+    defer {
+        server.terminate()
+        server.waitUntilExit()
+        try? FileManager.default.removeItem(at: socketURL)
+        try? FileManager.default.removeItem(at: scriptURL)
+    }
+    for _ in 0..<50 {
+        if FileManager.default.fileExists(atPath: socketURL.path) { break }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    let client = DiskIndexClient(socketURL: socketURL)
+    async let first = client.request(DiskIndexRequest(op: "search", q: "中文测试"))
+    async let second = client.request(DiskIndexRequest(op: "search", q: "swift"))
+    let responses = try await [first, second]
+    #expect(responses[0].hits?.first?.path == "/tmp/中文测试")
+    #expect(responses[1].hits?.first?.path == "/tmp/swift")
+    let cancelled = Task { try await client.request(DiskIndexRequest(op: "briefWait")) }
+    try await Task.sleep(for: .milliseconds(40))
+    cancelled.cancel()
+    do {
+        _ = try await cancelled.value
+        Issue.record("Expected cancellation")
+    } catch is CancellationError {}
+    let ping = try await client.request(DiskIndexRequest(op: "ping"))
+    #expect(ping.ok)
+    await client.close()
+}
+
 private func decode(_ json: String) throws -> DiskIndexResponse {
     try JSONDecoder().decode(DiskIndexResponse.self, from: Data(json.utf8))
 }

@@ -38,10 +38,55 @@ public final class Database {
         }
         // Keyword search (bm25 over FTS5) spends most of its time pinning purgeable page-cache pages on macOS.
         // Mapping the file skips that path; on a 64k-vector index keystroke search is ~2× faster (issue #93).
-        try execute("PRAGMA mmap_size = 1073741824")
+        try execute("PRAGMA mmap_size = 1073741824; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;")
     }
 
-    deinit { sqlite3_close_v2(handle) }
+    private static let maxCachedStatements = 128
+    private var statementCache: [String: OpaquePointer] = [:]
+    private var statementOrder: [String] = []
+
+    deinit {
+        for stmt in statementCache.values { sqlite3_finalize(stmt) }
+        statementCache.removeAll()
+        sqlite3_close_v2(handle)
+    }
+
+    fileprivate func borrowStatement(_ sql: String) throws -> (OpaquePointer, Bool) {
+        if let cached = statementCache[sql] {
+            if let idx = statementOrder.firstIndex(of: sql) {
+                statementOrder.remove(at: idx)
+            }
+            statementOrder.append(sql)
+            sqlite3_reset(cached)
+            sqlite3_clear_bindings(cached)
+            return (cached, true)
+        }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw Failure(message: "\(errorMessage) (in: \(sql.prefix(160)))")
+        }
+        if statementCache.count < Self.maxCachedStatements || !statementOrder.isEmpty {
+            if statementCache.count >= Self.maxCachedStatements {
+                let oldest = statementOrder.removeFirst()
+                if let old = statementCache.removeValue(forKey: oldest) {
+                    sqlite3_finalize(old)
+                }
+            }
+            statementCache[sql] = statement
+            statementOrder.append(sql)
+            return (statement, true)
+        }
+        return (statement, false)
+    }
+
+    fileprivate func returnStatement(_ statement: OpaquePointer, cached: Bool) {
+        if cached {
+            sqlite3_reset(statement)
+            sqlite3_clear_bindings(statement)
+        } else {
+            sqlite3_finalize(statement)
+        }
+    }
 
     public func execute(_ sql: String) throws {
         var error: UnsafeMutablePointer<CChar>?
@@ -63,6 +108,7 @@ public final class Database {
 
     /// Inside another transaction, a savepoint: its failure undoes only its own writes, and the outer one goes on.
     private var transactionDepth = 0
+    public var isInTransaction: Bool { transactionDepth > 0 }
 
     @discardableResult
     public func transaction<T>(_ body: () throws -> T) throws -> T {
@@ -99,18 +145,17 @@ public enum SQLValue {
 
 public final class Statement {
     private let statement: OpaquePointer
+    private let cached: Bool
     private let db: Database
 
     init(_ db: Database, _ sql: String) throws {
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db.handle, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
-            throw Database.Failure(message: "\(db.errorMessage) (in: \(sql.prefix(160)))")
-        }
-        self.statement = statement
+        let (stmt, cached) = try db.borrowStatement(sql)
+        self.statement = stmt
+        self.cached = cached
         self.db = db
     }
 
-    deinit { sqlite3_finalize(statement) }
+    deinit { db.returnStatement(statement, cached: cached) }
 
     func bind(_ values: [SQLValue]) throws {
         for (offset, value) in values.enumerated() {

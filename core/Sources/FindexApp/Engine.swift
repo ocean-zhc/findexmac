@@ -594,8 +594,15 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
+    private static let maxHelperBufferBytes = 32 << 20
+
     private func received(_ data: Data) {
         helperOutput.append(data)
+        if helperOutput.count > Self.maxHelperBufferBytes {
+            log("indexer: output buffer exceeded \(Self.maxHelperBufferBytes) bytes; dropping incomplete frame")
+            helperOutput.removeAll(keepingCapacity: false)
+            return
+        }
         while let newline = helperOutput.firstIndex(of: 0x0A) {
             let line = helperOutput[helperOutput.startIndex..<newline]
             helperOutput.removeSubrange(helperOutput.startIndex...newline)
@@ -773,16 +780,15 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
-    /// New vectors reach the panel: reload the searcher's copy, at most every 2 s during a long pass. If the panel
-    /// hasn't been used lately the vectors aren't loaded at all, and they load fresh when it opens.
+    /// New vectors reach the panel: incremental append (zero full reload unless deletions occurred).
     private func refreshSearcher(force: Bool) {
         guard force || Date().timeIntervalSince(lastSearcherRefresh) > 2 else { return }
         lastSearcherRefresh = Date()
         searchQueue.async { [self] in
             guard let searcher, searcher.vectorsLoaded else { return }
             let started = Date()
-            try? searcher.reload()
-            log("engine: searcher reloaded, \(searcher.vectorCount) vectors in \(ms(since: started))")
+            try? searcher.refreshIncremental()
+            log("engine: searcher refreshed, \(searcher.vectorCount) vectors in \(ms(since: started))")
         }
     }
 
@@ -794,7 +800,7 @@ nonisolated final class Engine: @unchecked Sendable {
         lastCodeRefresh = Date()
         searchQueue.async { [self] in
             guard let codeSearcher, codeSearcher.vectorsLoaded else { return }
-            try? codeSearcher.reload()
+            try? codeSearcher.refreshIncremental()
         }
     }
 
@@ -843,13 +849,33 @@ nonisolated final class Engine: @unchecked Sendable {
 
     // MARK: Search
 
-    /// Hybrid search. Without a vector it's keyword-only (file names, OCR and document text), which is what the panel
-    /// shows while the query encoder starts. Files that are gone (deleted since the last sync, or on a drive that's
-    /// unplugged) are left out.
-    /// `code`: the code index (its own folders), never anything else.
-    func search(_ text: String, vector: QueryVector?, prefixLast: Bool, kinds: Set<FileKind>? = nil,
-                limit: Int = 40, code: Bool = false, contentOnly: Bool = false) async -> [SearchHit] {
-        if code { return await searchCode(text, vector: vector, prefixLast: prefixLast, limit: limit) }
+    private let existsCacheLock = NSLock()
+    private var existsCache: [String: (exists: Bool, at: Date)] = [:]
+    private let summaryQueue = DispatchQueue(label: "Findex.summaries", qos: .utility)
+
+    private func cachedFileExists(_ path: String) -> Bool {
+        let now = Date()
+        if let hit = existsCacheLock.withLock({ existsCache[path] }), now.timeIntervalSince(hit.at) < 5.0 {
+            return hit.exists
+        }
+        let exists = FileManager.default.fileExists(atPath: path)
+        existsCacheLock.withLock {
+            if existsCache.count > 1024 { existsCache.removeAll(keepingCapacity: true) }
+            existsCache[path] = (exists, now)
+        }
+        return exists
+    }
+
+    /// Hybrid search returning both filtered hits and all-kind strong counts in ONE pass.
+    func searchWithCounts(_ text: String, vector: QueryVector?, prefixLast: Bool, kinds: Set<FileKind>? = nil,
+                          limit: Int = 40, code: Bool = false, contentOnly: Bool = false) async -> (hits: [SearchHit], counts: [FileKind: Int]) {
+        if code {
+            let hits = await searchCode(text, vector: vector, prefixLast: prefixLast, limit: limit)
+            let strong = Searcher.strongCount(hits)
+            var counts: [FileKind: Int] = [:]
+            for h in hits.prefix(strong) { counts[h.kind, default: 0] += 1 }
+            return (hits, counts)
+        }
         return await withCheckedContinuation { continuation in
             searchQueue.async { [self] in
                 var values = vector?.values
@@ -860,22 +886,31 @@ nonisolated final class Engine: @unchecked Sendable {
                     }
                     values = nil
                 }
-                let hits = try? searcher?.search(text, queryVector: values, kinds: kinds, limit: limit,
-                                                 prefixLast: prefixLast, contentOnly: contentOnly)
-                // Only files that are searched (`FolderSelection`'s rule, as the crawler walks them) and of types not
-                // skipped: a removed folder's rows (or a newly skipped type's) can outlive it until a helper syncs
-                // (indexing was paused, or the app quit first).
+                let result = (try? searcher?.searchWithCounts(text, queryVector: values, kinds: kinds, limit: limit,
+                                                              prefixLast: prefixLast, contentOnly: contentOnly))
+                    ?? (hits: [], counts: [:])
                 let (chosen, excluded, types): ([URL], [URL], Set<String>) = lock.withLock {
                     (self.roots, self.excluded, Set(self.excludedTypes))
                 }
                 let folders = chosen.map(\.path), skipped = excluded.map(\.path)
-                continuation.resume(returning: (hits ?? []).filter { hit in
-                    FolderSelection.isSearched(hit.path, folders: folders, skipped: skipped)
-                        && !types.contains((hit.path as NSString).pathExtension.lowercased())
-                        && FileManager.default.fileExists(atPath: hit.path)
-                })
+                var filtered: [SearchHit] = []
+                filtered.reserveCapacity(result.hits.count)
+                for hit in result.hits {
+                    guard FolderSelection.isSearched(hit.path, folders: folders, skipped: skipped),
+                          !types.contains((hit.path as NSString).pathExtension.lowercased()) else { continue }
+                    // Only stat-check the visible head (first 40 rows) to avoid blocking on slow/external mounts.
+                    if filtered.count < 40 && !cachedFileExists(hit.path) { continue }
+                    filtered.append(hit)
+                }
+                continuation.resume(returning: (filtered, result.counts))
             }
         }
+    }
+
+    func search(_ text: String, vector: QueryVector?, prefixLast: Bool, kinds: Set<FileKind>? = nil,
+                limit: Int = 40, code: Bool = false, contentOnly: Bool = false) async -> [SearchHit] {
+        await searchWithCounts(text, vector: vector, prefixLast: prefixLast, kinds: kinds, limit: limit,
+                               code: code, contentOnly: contentOnly).hits
     }
 
     private func searchCode(_ text: String, vector: QueryVector?, prefixLast: Bool, limit: Int) async -> [SearchHit] {
@@ -886,10 +921,13 @@ nonisolated final class Engine: @unchecked Sendable {
                 var values = vector?.values
                 if let vector, let indexed = codeSearcher.vectorSource, indexed != vector.source { values = nil }
                 let hits = (try? codeSearcher.search(text, queryVector: values, limit: limit, prefixLast: prefixLast)) ?? []
-                continuation.resume(returning: hits.filter { hit in
-                    FolderSelection.isSearched(hit.path, folders: roots, skipped: skipped)
-                        && FileManager.default.fileExists(atPath: hit.path)
-                })
+                var filtered: [SearchHit] = []
+                for hit in hits {
+                    guard FolderSelection.isSearched(hit.path, folders: roots, skipped: skipped) else { continue }
+                    if filtered.count < 40 && !cachedFileExists(hit.path) { continue }
+                    filtered.append(hit)
+                }
+                continuation.resume(returning: filtered)
             }
         }
     }
@@ -923,13 +961,16 @@ nonisolated final class Engine: @unchecked Sendable {
     }
 
     /// What's indexed under each folder; `code`: each code folder, in the code index.
+    /// Runs on a dedicated utility queue so Settings refreshes never stall live searches on `searchQueue`.
     func rootSummaries(code: Bool = false) async -> [RootSummary] {
-        await withCheckedContinuation { continuation in
-            searchQueue.async { [self] in
+        let indexDir = self.indexDirectory
+        let fileName = code ? IndexStore.codeFile : IndexStore.mainFile
+        return await withCheckedContinuation { continuation in
+            summaryQueue.async { [self] in
                 let (unreadable, leftOut) = lock.withLock {
                     (Set(code ? status.code.unreadableRoots : status.unreadableRoots), code ? [:] : status.leftOut)
                 }
-                let store = code ? codeStore : searchStore
+                let store = try? IndexStore(directory: indexDir, file: fileName)
                 let summaries = lock.withLock { code ? codeRoots : roots }.map { root -> RootSummary in
                     var summary = RootSummary(path: root.path, missing: !AppSettings.isFolder(root),
                                               unreadable: unreadable.contains(root.path))

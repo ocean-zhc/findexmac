@@ -8,6 +8,7 @@ mkdir -p "$test_dir/Sources/DiskIndexModelSupport" "$test_dir/Tests"
 ln -s "$repo_dir/Sources/DiskIndexKit" "$test_dir/Sources/DiskIndexKit"
 ln -s "$repo_dir/Sources/FindexKit" "$test_dir/Sources/FindexKit"
 ln -s "$repo_dir/Sources/FindexApp/DiskIndexModel.swift" "$test_dir/Sources/DiskIndexModelSupport/DiskIndexModel.swift"
+ln -s "$repo_dir/Sources/FindexApp/AppIndex.swift" "$test_dir/Sources/DiskIndexModelSupport/AppIndex.swift"
 ln -s "$repo_dir/Sources/FindexApp/Results.swift" "$test_dir/Sources/DiskIndexModelSupport/Results.swift"
 ln -s "$repo_dir/Sources/FindexApp/CombinedSearchResult.swift" "$test_dir/Sources/DiskIndexModelSupport/CombinedSearchResult.swift"
 ln -s "$repo_dir/Sources/FindexApp/SearchModel.swift" "$test_dir/Sources/DiskIndexModelSupport/SearchModel.swift"
@@ -49,6 +50,14 @@ final class Engine {
         let result = hits
         try? await Task.sleep(for: delay)
         return result
+    }
+    func searchWithCounts(_ text: String, vector: QueryVector?, prefixLast: Bool, kinds: Set<FileKind>? = nil,
+                          limit: Int = 40, code: Bool = false, contentOnly: Bool = false) async -> (hits: [SearchHit], counts: [FileKind: Int]) {
+        let found = await search(text, vector: vector, prefixLast: prefixLast, kinds: kinds,
+                                 limit: limit, code: code, contentOnly: contentOnly)
+        var counts: [FileKind: Int] = [:]
+        for hit in found.prefix(Searcher.strongCount(found)) { counts[hit.kind, default: 0] += 1 }
+        return (found, counts)
     }
     func open(_ row: ResultRow) {}
 }

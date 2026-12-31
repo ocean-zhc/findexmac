@@ -39,6 +39,33 @@ final class Previews {
 
     func clear() {
         cache.removeAllObjects()
+        Self.clearPDFCache()
+    }
+
+    private nonisolated static let pdfCacheLock = NSLock()
+    nonisolated(unsafe) private static var pdfCacheEntries: [(path: String, doc: PDFDocument)] = []
+
+    private nonisolated static func cachedPDF(for url: URL) -> PDFDocument? {
+        let path = url.path
+        if let hit = pdfCacheLock.withLock({ () -> PDFDocument? in
+            guard let idx = pdfCacheEntries.firstIndex(where: { $0.path == path }) else { return nil }
+            let entry = pdfCacheEntries.remove(at: idx)
+            pdfCacheEntries.append(entry)
+            return entry.doc
+        }) {
+            return hit
+        }
+        guard let doc = PDFDocument(url: url) else { return nil }
+        pdfCacheLock.withLock {
+            pdfCacheEntries.removeAll { $0.path == path }
+            pdfCacheEntries.append((path, doc))
+            if pdfCacheEntries.count > 3 { pdfCacheEntries.removeFirst(pdfCacheEntries.count - 3) }
+        }
+        return doc
+    }
+
+    private nonisolated static func clearPDFCache() {
+        pdfCacheLock.withLock { pdfCacheEntries.removeAll() }
     }
 
     /// What a picture depends on: the file, the page or moment, and for a page the words marked on it.
@@ -47,14 +74,27 @@ final class Previews {
             as NSString
     }
 
-    /// The frame at `seconds` (within half a second, so it's a quick seek).
+    /// The frame at `seconds` (within half a second, so it's a quick seek), cancelling generation on task cancel.
     private nonisolated static func frame(of url: URL, at seconds: Double, pixels: CGFloat) async -> CGImage? {
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: pixels, height: pixels)
-        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
-        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
-        return try? await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600)).image
+        guard !Task.isCancelled else { return nil }
+        final class GeneratorBox: @unchecked Sendable {
+            let generator: AVAssetImageGenerator
+            init(url: URL, pixels: CGFloat) {
+                let g = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+                g.appliesPreferredTrackTransform = true
+                g.maximumSize = CGSize(width: pixels, height: pixels)
+                g.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+                g.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+                self.generator = g
+            }
+            func cancel() { generator.cancelAllCGImageGeneration() }
+        }
+        let box = GeneratorBox(url: url, pixels: pixels)
+        return await withTaskCancellationHandler {
+            try? await box.generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600)).image
+        } onCancel: {
+            box.cancel()
+        }
     }
 
     /// Page `number` (1-based), fitted into a square of `pixels`, with `words` marked where they're on it, the way
@@ -63,11 +103,14 @@ final class Previews {
     private nonisolated static func page(_ number: Int, of url: URL, pixels: CGFloat, marking words: [String]) async
         -> CGImage? {
         await Task.detached(priority: .userInitiated) {
-            guard let document = PDFDocument(url: url),
+            guard !Task.isCancelled else { return nil }
+            guard let document = Self.cachedPDF(for: url),
                   let page = document.page(at: max(0, number - 1)) ?? document.page(at: 0) else { return nil }
+            guard !Task.isCancelled else { return nil }
             let transform = page.transform(for: .cropBox)
             let bounds = page.bounds(for: .cropBox).applying(transform)
             let marks = Self.places(of: words, on: page)
+            guard !Task.isCancelled else { return nil }
             var shown = CGRect(origin: .zero, size: bounds.size)
             if let first = marks.first?.applying(transform) {
                 let height = min(bounds.height, bounds.width / 1.5)
@@ -107,14 +150,25 @@ final class Previews {
         return rects
     }
 
-    /// Quick Look's picture of the file (the system caches these across apps).
+    /// Quick Look's picture of the file (the system caches these across apps), cancelling request on task cancel.
     private nonisolated static func thumbnail(_ url: URL, side: CGFloat, scale: CGFloat) async -> CGImage? {
-        let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: side, height: side), scale: scale,
-                                                   representationTypes: .thumbnail)
-        return await withCheckedContinuation { continuation in
-            QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { representation, _ in
-                continuation.resume(returning: representation?.cgImage)
+        guard !Task.isCancelled else { return nil }
+        let box = RequestResumeBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: side, height: side),
+                                                           scale: scale, representationTypes: .thumbnail)
+                box.setContinuation(continuation, request: request)
+                if Task.isCancelled {
+                    box.cancel()
+                    return
+                }
+                QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { representation, _ in
+                    box.resume(representation?.cgImage)
+                }
             }
+        } onCancel: {
+            box.cancel()
         }
     }
 }
@@ -194,9 +248,11 @@ struct FilePreviewPicture: View {
         .task(id: url) {
             let side = max(size.width, size.height)
             loadedURL = url
-            image = Thumbnails.shared.cached(url, side: side)
+            image = Thumbnails.shared.cached(url, side: side, scale: scale)
             finished = image != nil
             if image == nil {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled else { return }
                 let loaded = await Thumbnails.shared.load(url, side: side, scale: scale)
                 guard !Task.isCancelled else { return }
                 image = loaded
@@ -269,7 +325,7 @@ struct PreviewPicture: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Color.primary.opacity(0.05))
                     .overlay {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: row.url.path))
+                        Image(nsImage: IconCache.shared.icon(for: row.url))
                             .resizable()
                             .frame(width: 64, height: 64)
                             .opacity(loaded ? 1 : 0.4)
@@ -291,7 +347,11 @@ struct PreviewPicture: View {
             image = Previews.shared.cached(row, side: side)
             loaded = image != nil
             if image == nil {
-                image = await Previews.shared.load(row, side: side, scale: scale)
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled else { return }
+                let next = await Previews.shared.load(row, side: side, scale: scale)
+                guard !Task.isCancelled else { return }
+                image = next
                 loaded = true
             }
         }
@@ -482,18 +542,19 @@ struct Passage: View {
 /// are marked, the line it opens at is lit, and the card opens scrolled to it. Long lines run past the edge.
 struct CodeLines: View {
     let row: ResultRow
-    @State private var text: String?
+    @State private var renderedLines: [AttributedString] = []
+    @State private var scrollTarget: Int?
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 1) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { offset, line in
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    ForEach(Array(renderedLines.enumerated()), id: \.offset) { offset, line in
                         HStack(alignment: .firstTextBaseline, spacing: 10) {
                             Text(number(offset))
                                 .foregroundStyle(.tertiary)
                                 .frame(width: gutter, alignment: .trailing)
-                            Text(marked(line))
+                            Text(line)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
@@ -508,8 +569,8 @@ struct CodeLines: View {
                 .padding(.horizontal, 8)
             }
             .scrollIndicators(.never)
-            .onChange(of: text) {
-                if let target = focusOffset ?? firstMarked, target > 3 { proxy.scrollTo(target - 2, anchor: .top) }
+            .onChange(of: scrollTarget) { _, target in
+                if let target, target > 3 { proxy.scrollTo(target - 2, anchor: .top) }
             }
         }
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.045)))
@@ -519,12 +580,35 @@ struct CodeLines: View {
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.1),
                                                                                     lineWidth: 0.5))
-        .task(id: row.previewKey) { text = await Previews.shared.passage(row.segmentID, true) }
-    }
-
-    private var lines: [String] {
-        (text ?? "").split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" })
-            .map { $0.replacingOccurrences(of: "\t", with: "    ") }
+        .task(id: row.previewKey) {
+            let loaded = await Previews.shared.passage(row.segmentID, true)
+            guard !Task.isCancelled else { return }
+            let highlightWords = Array(Set((row.foundWords + row.terms).filter { $0.count >= 2 }))
+            let focusLine = row.segment == .lines ? row.focus.map { Int($0) - firstNumber } : nil
+            let computed = await Task.detached(priority: .userInitiated) { () -> ([AttributedString], Int?) in
+                let rawLines = (loaded ?? "").split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" })
+                    .map { $0.replacingOccurrences(of: "\t", with: "    ") }
+                var firstMatch: Int?
+                let out = rawLines.enumerated().map { idx, line -> AttributedString in
+                    var result = AttributedString(line.isEmpty ? " " : line)
+                    var matched = false
+                    for word in highlightWords {
+                        for found in SearchText.matches(of: word, in: line) {
+                            guard let range = Range(found, in: result) else { continue }
+                            result[range].backgroundColor = Color(red: 1, green: 0.86, blue: 0.2)
+                            result[range].foregroundColor = .black
+                            matched = true
+                        }
+                    }
+                    if matched && firstMatch == nil { firstMatch = idx }
+                    return result
+                }
+                return (out, focusLine ?? firstMatch)
+            }.value
+            guard !Task.isCancelled else { return }
+            renderedLines = computed.0
+            scrollTarget = computed.1
+        }
     }
 
     /// A stretch's lines are the file's; a notebook's stretch has no numbers of its own, so its lines count from 1.
@@ -532,33 +616,10 @@ struct CodeLines: View {
 
     private func number(_ offset: Int) -> String { "\(firstNumber + offset)" }
 
-    private var gutter: CGFloat { CGFloat(String(firstNumber + max(lines.count, 1)).count) * 7 + 2 }
+    private var gutter: CGFloat { CGFloat(String(firstNumber + max(renderedLines.count, 1)).count) * 7 + 2 }
 
-    /// The line it opens at, in the stretch.
-    private var focusOffset: Int? {
-        guard row.segment == .lines, let focus = row.focus else { return nil }
-        return Int(focus) - firstNumber
-    }
-
-    private func isFocus(_ offset: Int) -> Bool { offset == focusOffset }
-
-    private var words: [String] {
-        Array(Set((row.foundWords + row.terms).filter { $0.count >= 2 }))
-    }
-
-    private var firstMarked: Int? {
-        lines.firstIndex { line in words.contains { !SearchText.matches(of: $0, in: line).isEmpty } }
-    }
-
-    private func marked(_ line: String) -> AttributedString {
-        var result = AttributedString(line.isEmpty ? " " : line)
-        for word in words {
-            for found in SearchText.matches(of: word, in: line) {
-                guard let range = Range(found, in: result) else { continue }
-                result[range].backgroundColor = Color(red: 1, green: 0.86, blue: 0.2)
-                result[range].foregroundColor = .black
-            }
-        }
-        return result
+    private func isFocus(_ offset: Int) -> Bool {
+        guard row.segment == .lines, let focus = row.focus else { return false }
+        return offset == Int(focus) - firstNumber
     }
 }
